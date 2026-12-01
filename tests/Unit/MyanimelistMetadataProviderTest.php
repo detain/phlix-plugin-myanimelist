@@ -764,14 +764,14 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
     public function test_parse_falls_back_to_medium_picture_when_no_large(): void
     {
-        $json = '{"id":5,"title":"X","main_picture":{"medium":"m.jpg"}}';
+        $json = '{"id":5,"title":"X","main_picture":{"medium":"https://cdn.myanimelist.net/m.jpg"}}';
         /** @var array<string, mixed> $decoded */
         $decoded = json_decode($json, true);
 
         /** @var array<string, mixed> $result */
         $result = $this->invokePrivate($this->makeProvider(), 'parseAnimeResponse', [$decoded]);
 
-        $this->assertSame('m.jpg', $result['poster_url']);
+        $this->assertSame('https://cdn.myanimelist.net/m.jpg', $result['poster_url']);
     }
 
     public function test_parse_returns_nulls_for_missing_optional_fields(): void
@@ -814,8 +814,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
     public function test_parse_extracts_fanart_from_additional_pictures(): void
     {
-        $json = '{"id":9,"title":"With Art","main_picture":{"large":"poster.jpg"},'
-            . '"pictures":[{"medium":"fan-med.jpg","large":"fan-large.jpg"},{"large":"second.jpg"}]}';
+        $json = '{"id":9,"title":"With Art","main_picture":{"large":"https://cdn/poster.jpg"},'
+            . '"pictures":[{"medium":"https://cdn/fan-med.jpg","large":"https://cdn/fan-large.jpg"},'
+            . '{"large":"https://cdn/second.jpg"}]}';
         /** @var array<string, mixed> $decoded */
         $decoded = json_decode($json, true);
 
@@ -823,13 +824,13 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $result = $this->invokePrivate($this->makeProvider(), 'parseAnimeResponse', [$decoded]);
 
         // poster comes from main_picture; fanart from the first additional picture (large preferred)
-        $this->assertSame('poster.jpg', $result['poster_url']);
-        $this->assertSame('fan-large.jpg', $result['fanart_url']);
+        $this->assertSame('https://cdn/poster.jpg', $result['poster_url']);
+        $this->assertSame('https://cdn/fan-large.jpg', $result['fanart_url']);
     }
 
     public function test_parse_fanart_falls_back_to_medium_then_null(): void
     {
-        $withMedium = json_decode('{"id":1,"title":"X","pictures":[{"medium":"m.jpg"}]}', true);
+        $withMedium = json_decode('{"id":1,"title":"X","pictures":[{"medium":"https://cdn/m.jpg"}]}', true);
         $noPictures = json_decode('{"id":2,"title":"Y"}', true);
 
         /** @var array<string, mixed> $a */
@@ -837,7 +838,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         /** @var array<string, mixed> $b */
         $b = $this->invokePrivate($this->makeProvider(), 'parseAnimeResponse', [$noPictures]);
 
-        $this->assertSame('m.jpg', $a['fanart_url']);
+        $this->assertSame('https://cdn/m.jpg', $a['fanart_url']);
         $this->assertNull($b['fanart_url']);
     }
 
@@ -850,7 +851,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $raw = [
             'pictures' => [
                 'not an array',
-                ['large' => 'should-not-reach.jpg'],
+                ['large' => 'https://cdn/should-not-reach.jpg'],
             ],
         ];
 
@@ -869,7 +870,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $raw = [
             'pictures' => [
                 ['width' => 100, 'height' => 200], // no large or medium
-                ['large' => 'should-not-reach.jpg'],
+                ['large' => 'https://cdn/should-not-reach.jpg'],
             ],
         ];
 
@@ -905,6 +906,157 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $result = $this->invokePrivate($this->makeProvider(), 'mapToMetadataReturn', [$parsed]);
 
         $this->assertSame('backdrop.jpg', $result['fanart_url']);
+    }
+
+    // -------------------------------------------------------------------------
+    // S-myanimelist-15 (finding phlix-myanimelist-022): https scheme allowlist
+    // -------------------------------------------------------------------------
+
+    /**
+     * Every picture URL must arrive over the scheme MAL's CDN actually uses.
+     * These are the shapes a hostile or corrupted payload could carry; the
+     * mapper drops all of them (fail-closed allowlist, strict-lowercase).
+     *
+     * @return array<string, array{string}>
+     */
+    public static function nonHttpsPictureUrlProvider(): array
+    {
+        return [
+            'javascript'     => ['javascript:alert(1)'],
+            'data uri'       => ['data:image/png;base64,AAAA'],
+            'plain http'     => ['http://evil.example.com/x.jpg'],
+            'scheme relative' => ['//evil.example.com/x.jpg'],
+            'bare relative'  => ['poster.jpg'],
+        ];
+    }
+
+    /**
+     * Both main_picture sizes carrying a non-https URL => poster is null
+     * ("no artwork"), never the hostile string.
+     */
+    #[DataProvider('nonHttpsPictureUrlProvider')]
+    public function test_parse_drops_non_https_main_picture_urls(string $evil): void
+    {
+        $raw = [
+            'id'           => 21,
+            'title'        => 'X',
+            'main_picture' => ['large' => $evil, 'medium' => $evil],
+        ];
+
+        /** @var array<string, mixed> $parsed */
+        $parsed = $this->invokePrivate($this->makeProvider(), 'parseAnimeResponse', [$raw]);
+
+        $this->assertNull($parsed['poster_url']);
+    }
+
+    /**
+     * First additional picture carrying a non-https URL in both sizes =>
+     * fanart is null.
+     */
+    #[DataProvider('nonHttpsPictureUrlProvider')]
+    public function test_parse_drops_non_https_fanart_picture_urls(string $evil): void
+    {
+        $raw = [
+            'id'       => 21,
+            'title'    => 'X',
+            'pictures' => [['large' => $evil, 'medium' => $evil]],
+        ];
+
+        /** @var array<string, mixed> $parsed */
+        $parsed = $this->invokePrivate($this->makeProvider(), 'parseAnimeResponse', [$raw]);
+
+        $this->assertNull($parsed['fanart_url']);
+    }
+
+    /**
+     * A non-https large must fall through to an https medium (the drop is
+     * per-size, not per-field), and https values pass untouched.
+     */
+    public function test_parse_falls_back_from_non_https_large_to_https_medium(): void
+    {
+        $raw = [
+            'id'           => 21,
+            'title'        => 'X',
+            'main_picture' => ['large' => 'http://evil.example.com/l.jpg', 'medium' => 'https://cdn/medium.jpg'],
+            'pictures'     => [['large' => 'javascript:alert(1)', 'medium' => 'https://cdn/fan.jpg']],
+        ];
+
+        /** @var array<string, mixed> $parsed */
+        $parsed = $this->invokePrivate($this->makeProvider(), 'parseAnimeResponse', [$raw]);
+
+        $this->assertSame('https://cdn/medium.jpg', $parsed['poster_url']);
+        $this->assertSame('https://cdn/fan.jpg', $parsed['fanart_url']);
+    }
+
+    /**
+     * End-to-end through the real adapter: when every artwork URL fails the
+     * allowlist, getImages carries neither a poster nor a fanart key.
+     */
+    public function test_get_images_omits_groups_whose_urls_fail_the_scheme_allowlist(): void
+    {
+        $provider = new class(['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            protected function httpGetJson(string $url): ?array
+            {
+                return [
+                    'id'           => 1,
+                    'title'        => 'Evil Art',
+                    'main_picture' => ['large' => 'http://evil.example.com/p.jpg'],
+                    'pictures'     => [['large' => 'data:image/png;base64,AAAA']],
+                ];
+            }
+        };
+
+        $this->assertSame([], $provider->getImages('1'));
+    }
+
+    /**
+     * Mirror leg: https artwork flows through to both groups unchanged.
+     */
+    public function test_get_images_keeps_https_poster_and_fanart_groups(): void
+    {
+        $provider = new class(['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            protected function httpGetJson(string $url): ?array
+            {
+                return [
+                    'id'           => 1,
+                    'title'        => 'Good Art',
+                    'main_picture' => ['large' => 'https://cdn.myanimelist.net/p.jpg'],
+                    'pictures'     => [['large' => 'https://cdn.myanimelist.net/fan.jpg']],
+                ];
+            }
+        };
+
+        $images = $provider->getImages('1');
+
+        $this->assertArrayHasKey('poster', $images);
+        $this->assertArrayHasKey('fanart', $images);
+        $this->assertSame('https://cdn.myanimelist.net/p.jpg', $images['poster'][0]['url']);
+        $this->assertSame('https://cdn.myanimelist.net/fan.jpg', $images['fanart'][0]['url']);
+    }
+
+    /**
+     * The width/height passthrough arms: int dimensions ride into the
+     * host-facing shape; string dimensions and missing keys do not.
+     */
+    public function test_normalize_image_groups_carries_present_int_width_and_height(): void
+    {
+        $groups = [
+            'poster' => [
+                ['url' => 'https://cdn/p.jpg', 'width' => 640, 'height' => 960],
+                ['url' => 'https://cdn/q.jpg', 'width' => '640', 'height' => 960],
+                ['url' => 'https://cdn/r.jpg'],
+            ],
+        ];
+
+        /** @var array<string, list<array<string, mixed>>> $result */
+        $result = $this->invokePrivate($this->makeProvider(), 'normalizeImageGroups', [$groups]);
+
+        $this->assertSame(640, $result['poster'][0]['width']);
+        $this->assertSame(960, $result['poster'][0]['height']);
+        $this->assertArrayNotHasKey('width', $result['poster'][1]);
+        $this->assertSame(960, $result['poster'][1]['height']);
+        $this->assertArrayNotHasKey('width', $result['poster'][2]);
+        $this->assertArrayNotHasKey('height', $result['poster'][2]);
     }
 
     // -------------------------------------------------------------------------

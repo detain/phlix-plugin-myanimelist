@@ -542,7 +542,7 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
             'https://api.myanimelist.net/v2/anime/1' => [
                 'id' => 1,
                 'title' => 'Test',
-                'main_picture' => ['large' => 'p.jpg'],
+                'main_picture' => ['large' => 'https://cdn.myanimelist.net/p.jpg'],
                 'pictures' => [],
             ],
         ]);
@@ -593,7 +593,7 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
             'https://api.myanimelist.net/v2/anime/1' => [
                 'id' => 1,
                 'title' => 'Test',
-                'main_picture' => ['large' => 'p.jpg'],
+                'main_picture' => ['large' => 'https://cdn.myanimelist.net/p.jpg'],
                 'pictures' => [],
             ],
         ]);

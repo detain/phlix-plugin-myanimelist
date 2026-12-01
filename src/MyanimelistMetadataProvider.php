@@ -590,8 +590,23 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     public function getImages(string $externalId): array
     {
+        return $this->normalizeImageGroups($this->adapter()->getImages($externalId));
+    }
+
+    /**
+     * Re-shape adapter image groups into the host-facing list contract.
+     *
+     * The scheme allowlist (phlix-myanimelist-022) binds upstream at
+     * parseAnimeResponse(); this loop only drops blank urls and carries
+     * int-typed width/height through when an entry provides them.
+     *
+     * @param array<array-key, array<array-key, array<string, mixed>>> $groups Adapter-shaped groups.
+     * @return array<string, list<array{url: non-empty-string, width?: int, height?: int}>>
+     */
+    private function normalizeImageGroups(array $groups): array
+    {
         $images = [];
-        foreach ($this->adapter()->getImages($externalId) as $group => $entries) {
+        foreach ($groups as $group => $entries) {
             $list = [];
             foreach ($entries as $entry) {
                 $url = $entry['url'] ?? '';
@@ -1551,17 +1566,14 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             : null;
 
         $mainPicture = is_array($raw['main_picture'] ?? null) ? $raw['main_picture'] : [];
-        // `!== ''` matters: MAL (and any partial `fields=` response) can carry
-        // an empty string where artwork should be — an '' would defeat the
-        // `??` fallbacks below and paint "poster exists but is blank".
-        $pictureLarge = isset($mainPicture['large']) && is_string($mainPicture['large'])
-            && $mainPicture['large'] !== ''
-            ? $mainPicture['large']
-            : null;
-        $pictureMedium = isset($mainPicture['medium']) && is_string($mainPicture['medium'])
-            && $mainPicture['medium'] !== ''
-            ? $mainPicture['medium']
-            : null;
+        // Scheme allowlist (phlix-myanimelist-022): only a non-empty `https://`
+        // URL survives — MAL's CDN is https-only, so anything else (`http:`,
+        // `data:`, `javascript:`, a bare relative path) is hostile or corrupt
+        // payload and is dropped here rather than forwarded to hosts. The
+        // empty-string law rides inside httpsUrl(): '' must fall through to
+        // the `??` fallbacks, never paint "poster exists but is blank".
+        $pictureLarge = $this->httpsUrl($mainPicture['large'] ?? null);
+        $pictureMedium = $this->httpsUrl($mainPicture['medium'] ?? null);
 
         $genres = [];
         if (isset($raw['genres']) && is_array($raw['genres'])) {
@@ -1637,7 +1649,8 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * Derive a fanart/backdrop URL from a MAL anime's additional `pictures`.
      *
      * MAL's `main_picture` is the poster; the `pictures` array carries extra
-     * artwork. We take the first entry (preferring its large size) as fanart.
+     * artwork. We take the first entry (preferring its large size) as fanart,
+     * and only when it passes the https scheme allowlist (httpsUrl()).
      *
      * @param array<string, mixed> $raw Decoded anime-details JSON.
      *
@@ -1654,14 +1667,46 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             return null;
         }
 
-        if (isset($first['large']) && is_string($first['large']) && $first['large'] !== '') {
-            return $first['large'];
+        $large = $this->httpsUrl($first['large'] ?? null);
+        if ($large !== null) {
+            return $large;
         }
-        if (isset($first['medium']) && is_string($first['medium']) && $first['medium'] !== '') {
-            return $first['medium'];
+
+        $medium = $this->httpsUrl($first['medium'] ?? null);
+        if ($medium !== null) {
+            return $medium;
         }
 
         return null;
+    }
+
+    /**
+     * Enforce the mapper's image-URL scheme allowlist.
+     *
+     * Defense-in-depth for phlix-myanimelist-022: MAL's CDN serves artwork
+     * over https only, so a picture field carrying any other scheme
+     * (`http:`, `data:`, `javascript:`, a scheme-relative or bare relative
+     * path) indicates a hostile or corrupted payload. Such values are
+     * dropped here, at the single boundary where upstream artwork enters the
+     * internal metadata shape, instead of reaching hosts that render them.
+     * The prefix test is strict-lowercase on purpose: `HTTPS://` is not a
+     * value MAL ever emits, and fail-closed is the safe reading.
+     *
+     * @param mixed $value Raw picture-field value from decoded MAL JSON.
+     *
+     * @return string|null The URL when it is a non-empty `https://` URL, else null.
+     */
+    private function httpsUrl(mixed $value): ?string
+    {
+        if (!is_string($value) || $value === '') {
+            return null;
+        }
+
+        if (!str_starts_with($value, 'https://')) {
+            return null;
+        }
+
+        return $value;
     }
 
     // -------------------------------------------------------------------------

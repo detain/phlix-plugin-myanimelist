@@ -2463,6 +2463,31 @@ final class MyanimelistMetadataProviderTest extends TestCase
     }
 
     /**
+     * Latch parity for the deprecated lookup() entry point: it is not routed
+     * through the adapter, but a latched instance must refuse it too — after
+     * onDisable() it returns empty without touching transport, exactly like
+     * the two bridge calls above.
+     */
+    public function test_lookup_is_inert_after_on_disable(): void
+    {
+        $provider = $this->makeCountingProbeProvider();
+
+        // Proof the probe path is live for lookup() before disable —
+        // otherwise the post-disable emptiness below would be vacuous.
+        $this->assertNotSame([], $provider->lookup('/anime/Hellsing S01E01.mkv'));
+
+        $provider->onDisable();
+        $provider->transportUrls = [];
+
+        $this->assertSame([], $provider->lookup('/anime/Hellsing S01E01.mkv'));
+        $this->assertSame(
+            [],
+            $provider->transportUrls,
+            'a disabled provider must not issue MAL requests through lookup()',
+        );
+    }
+
+    /**
      * The latch is per-instance and stays closed for the orphaned instance:
      * re-enable normally builds a FRESH instance (the server's PluginLoader
      * re-instantiates the entry class), so a disabled instance must never

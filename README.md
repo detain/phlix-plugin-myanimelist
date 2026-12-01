@@ -86,8 +86,10 @@ MetadataManager, which then drives the standard triad against the adapter:
 
 The legacy `lookup($filePath)` entry point (filename parsing → search → details) is
 **deprecated**: the host does not call it — the live path is the adapter triad above.
-It remains implemented only for interface parity and is scheduled for removal in
-v0.4.0.
+No interface declares `lookup`, so it is retained only for legacy external callers;
+it (and the filename corpus it alone exercises) is scheduled for removal in v0.4.0.
+Like the adapter-routed bridge calls, it honors the PG-171 disable latch: after
+`onDisable()` it returns `[]` without touching the API.
 
 ## MAL API Notes
 

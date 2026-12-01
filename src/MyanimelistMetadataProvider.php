@@ -746,8 +746,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      *
      * @deprecated since v0.3.0 — the host does not call this entry point; the
      *     live path is the adapter triad ({@see MyanimelistMetadataProviderAdapter})
-     *     plus SourceRegistry, as the README states. Kept for interface parity
-     *     only; removal is planned for the next minor release (v0.4.0), at
+     *     plus SourceRegistry, as the README states. No interface declares
+     *     `lookup` — not {@see MetadataSourceInterface}, not the host adapter
+     *     contract — so this method is retained only for legacy external
+     *     callers; removal is planned for the next minor release (v0.4.0), at
      *     which point the filename corpus it alone exercises goes too.
      *
      * @param string $filePath Absolute filesystem path of the media item.
@@ -770,10 +772,16 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      *     runtime_ticks: int|null,
      *     studio: string|null,
      *     adult_rating: string|null
-     * }|array{} Matched anime metadata or empty array when not found.
+     * }|array{} Matched anime metadata or empty array when not found —
+     *     including always after {@see onDisable()}, which latches this
+     *     instance against the orphaned host adapter ({@see $disabled}).
      */
     public function lookup(string $filePath): array
     {
+        if ($this->disabled) {
+            return [];
+        }
+
         // Step 1: Extract anime name from filename
         $animeName = $this->extractAnimeName($filePath);
         if ($animeName === null) {

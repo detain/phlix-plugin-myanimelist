@@ -595,6 +595,7 @@ final class MyanimelistTransportTest extends TestCase
         $this->assertSame([
             'X-MAL-CLIENT-ID' => 'test-id',
             'Accept' => 'application/json',
+            'User-Agent' => 'phlix-plugin-myanimelist/0.3.0 (+https://github.com/detain/phlix-plugin-myanimelist)',
         ], $captured['headers']);
 
         // Wire law: serialize through the same path the vendored client takes
@@ -608,6 +609,15 @@ final class MyanimelistTransportTest extends TestCase
         $this->assertStringContainsString("\r\nX-MAL-CLIENT-ID: test-id\r\n", $wire);
         $this->assertStringContainsString("\r\nAccept: application/json\r\n", $wire);
         $this->assertStringNotContainsString("0: X-MAL-CLIENT-ID", $wire);
+        // Attribution law: our User-Agent arrives on the wire and the withHeader
+        // overlay REPLACES the vendor's default `workerman/http-client` stamp
+        // (Request::__construct seeds the default; same-key application wins).
+        $this->assertStringContainsString(
+            "\r\nUser-Agent: phlix-plugin-myanimelist/0.3.0 "
+            . "(+https://github.com/detain/phlix-plugin-myanimelist)\r\n",
+            $wire
+        );
+        $this->assertStringNotContainsString('workerman/http-client', $wire);
     }
 
     /**
@@ -690,8 +700,12 @@ final class MyanimelistTransportTest extends TestCase
                 'allow_self_signed' => false,
                 'SNI_enabled' => true,
                 'peer_name' => 'api.myanimelist.net',
+                // TLS 1.2/1.3 floor declared on every dial (see tlsContext
+                // docblock for where the declaration binds vs the manual mask).
+                'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT
+                    | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
             ],
-        ], $ssl);
+        ], $ssl, 'default arm must carry the strict section with the protocol floor');
     }
 
     /**
@@ -722,6 +736,10 @@ final class MyanimelistTransportTest extends TestCase
                 'allow_self_signed' => true,
                 'SNI_enabled' => true,
                 'peer_name' => 'api.myanimelist.net',
+                // The escape hatch relaxes peer AUTHENTICATION only — the
+                // protocol floor rides the lax arm unchanged.
+                'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT
+                    | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
             ],
         ], $ssl, 'toggle=false must reach the dial as an explicit lax ssl section');
 
@@ -735,6 +753,82 @@ final class MyanimelistTransportTest extends TestCase
             $warnings[0]
         );
         $this->assertStringNotContainsString('unauthenticated', $warnings[0]);
+    }
+
+    /**
+     * Pool-options pin: the client constructor's timeout budget must reach the
+     * vendored ConnectionPool's OWN option array — the sole structure the
+     * library actually consults (closeTimeoutConnection() reads
+     * $this->options['connect_timeout'] and ['timeout'] and nothing else).
+     *
+     * This is the REAL-side pin for the connect-timeout and pool-read-timeout
+     * config: the vendor ships 30s defaults for both, a triple of the plugin's
+     * 10s wall-clock deadline, so a black-holed endpoint would sit in SYN long
+     * after requestAndWait() had given up. A constructor regression (option
+     * name drift, dropped key) lands this test red while the request-level
+     * mirror — which the vendor never reads — stays silently inert.
+     */
+    public function test_client_constructor_timeouts_reach_the_pool_options_not_vendor_defaults(): void
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $client = $this->invoke($provider, 'getHttpClient', []);
+
+        $poolProp = new \ReflectionProperty(Client::class, '_connectionPool');
+        $poolProp->setAccessible(true);
+        $pool = $poolProp->getValue($client);
+        $this->assertIsObject($pool);
+
+        $optionsProp = new \ReflectionProperty($pool, 'options');
+        $optionsProp->setAccessible(true);
+        /** @var array<string, mixed> $poolOptions */
+        $poolOptions = $optionsProp->getValue($pool);
+
+        // Our values must WIN over the vendor's 30s defaults.
+        $this->assertSame(10, $poolOptions['timeout']);
+        $this->assertSame(5, $poolOptions['connect_timeout']);
+        // The complete ssl section rides into the pool options too (it is the
+        // same `context` the dialed-connection tests read off the socket).
+        $this->assertArrayHasKey('context', $poolOptions);
+
+        // Vendor tripwire (same scan style as the insecure-defaults pins):
+        // the pool really reads these option names — an upgrade renaming them
+        // must redden this before our budget silently evaporates.
+        $poolFile = (new \ReflectionClass($pool))->getFileName();
+        $this->assertIsString($poolFile);
+        $poolSource = (string) file_get_contents($poolFile);
+        $this->assertStringContainsString("\$this->options['connect_timeout']", $poolSource);
+        $this->assertStringContainsString("\$this->options['timeout']", $poolSource);
+    }
+
+    /**
+     * Coupling pin: the USER_AGENT constant's version segment must match
+     * plugin.json's declared version.
+     *
+     * Attribution that misstates the release is worse than none — it poisons
+     * upstream log analysis. The literal lives in the class (hot-path, no JSON
+     * parse per request); this test is the release ritual's tooth: bumping
+     * plugin.json without re-deriving the User-Agent goes red here.
+     */
+    public function test_user_agent_version_is_coupled_to_plugin_json(): void
+    {
+        $userAgent = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getConstant('USER_AGENT');
+        $this->assertIsString($userAgent);
+
+        $manifestPath = dirname(__DIR__, 2) . '/plugin.json';
+        /** @var array<string, mixed> $manifest */
+        $manifest = json_decode((string) file_get_contents($manifestPath), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($manifest);
+        $version = $manifest['version'] ?? null;
+        $this->assertIsString($version);
+
+        // The literal embeds the version as `/<version> ` (slash-delimited,
+        // space-closed before the contact URL) — pin exactly that seam.
+        $this->assertStringContainsString(
+            '/' . $version . ' ',
+            $userAgent,
+            'User-Agent version segment must equal plugin.json version'
+        );
     }
 
     /**

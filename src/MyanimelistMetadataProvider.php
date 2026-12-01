@@ -87,7 +87,9 @@ use Workerman\Timer;
  * ## Protocol notes
  *
  * MAL uses a REST/JSON API at https://api.myanimelist.net/v2.
- * Every request carries the `X-MAL-CLIENT-ID: <client_id>` header.
+ * Every request carries the `X-MAL-CLIENT-ID: <client_id>` header and
+ * identifies itself with the `User-Agent: phlix-plugin-myanimelist/<version>
+ * (+https://github.com/detain/phlix-plugin-myanimelist)` attribution header.
  * Search: `GET /anime?q=<query>&limit=10`.
  * Details: `GET /anime/{id}?fields=...`.
  *
@@ -152,9 +154,44 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private const MIN_MATCH_SCORE = 580;
 
     /**
-     * HTTP request timeout in seconds.
+     * HTTP timeout budget in seconds — declared in three places, enforced in
+     * two (advertised-vs-real posture, same discipline as the inert
+     * per-request `verify_ssl` note in {@see requestAndWait()}).
+     *
+     * 1. Pool-level read timeout: the client constructor passes it to
+     *    workerman/http-client's ConnectionPool, whose periodic sweep closes
+     *    any in-use connection idle on a response for longer than this and
+     *    fails it with a 'read ... timeout' error. REAL enforcement.
+     * 2. Wall-clock deadline: {@see requestAndWait()} bounds its cooperative
+     *    wait at this value plus one second of grace. REAL enforcement.
+     * 3. Per-request `timeout` option on the request array: INERT — the
+     *    vendored Request never reads it; only ConnectionPool consults the
+     *    pool-level copy. Kept as declarative documentation of intent.
      */
     private const HTTP_TIMEOUT_SEC = 10;
+
+    /**
+     * Pool-level connect timeout in seconds.
+     *
+     * workerman/http-client ships a 30-second connect budget by default —
+     * three times our whole wall-clock deadline, so a black-holed endpoint
+     * would sit in SYN until long after {@see requestAndWait()} had already
+     * given up. The constructor passes this tighter value so the pool's
+     * sweep fails a stuck connection attempt ('connect ... timeout') inside
+     * our own budget. REAL enforcement (ConnectionPool reads the option).
+     */
+    private const HTTP_CONNECT_TIMEOUT_SEC = 5;
+
+    /**
+     * User-Agent attribution header sent on every request, replacing the
+     * vendor's default `workerman/http-client` stamp.
+     *
+     * The version segment is coupled to plugin.json by a test pin
+     * (MyanimelistTransportTest::test_user_agent_version_is_coupled_to_plugin_json);
+     * a release that bumps plugin.json without re-deriving this literal is
+     * caught red, not silently misattributed.
+     */
+    private const USER_AGENT = 'phlix-plugin-myanimelist/0.3.0 (+https://github.com/detain/phlix-plugin-myanimelist)';
 
     /**
      * Minimum interval between API requests in seconds (rate protection).
@@ -988,12 +1025,21 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         $headers = [
             self::CLIENT_ID_HEADER => $this->clientId,
             'Accept' => 'application/json',
+            // Attribution replaces the vendor's default `workerman/http-client`
+            // stamp: Request::end() applies these headers over the built-in
+            // set key-by-key, so this User-Agent wins on the wire.
+            'User-Agent' => self::USER_AGENT,
         ];
 
         /** @var array<string, mixed> $options */
         $options = [
             'method'  => 'GET',
             'headers' => $headers,
+            // DECLARATIVE ONLY — the vendored Request never reads a per-request
+            // `timeout`; ConnectionPool's sweep enforces the pool-level copy
+            // (constructor option), and requestAndWait()'s wall-clock deadline
+            // bounds the wait. The same constant names all three (see its
+            // docblock); keeping it here documents intent at the call site.
             'timeout' => self::HTTP_TIMEOUT_SEC,
             // Redirects are REFUSED outright: the vendored client (v3.1.3)
             // defaults to following up to 5, and Request::redirect() re-issues
@@ -1034,9 +1080,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
 
         // Cooperative wait — yields to the event loop so other tasks proceed
-        // while the response is in flight. Bounded by WALL CLOCK (the same
-        // seconds the request `timeout` is declared in) plus a small grace, so
-        // a lost callback can never wedge the worker: tick-counting would let
+        // while the response is in flight. Bounded by WALL CLOCK (one
+        // HTTP_TIMEOUT_SEC plus a small grace — the deadline is the REAL
+        // bound; the per-request `timeout` option above is declarative only)
+        // so a lost callback can never wedge the worker: tick-counting would let
         // any runtime that coalesces or fast-forwards ticks stretch the bound
         // to arbitrary wall time.
         $deadline = ($this->clock)() + self::HTTP_TIMEOUT_SEC + 1.0;
@@ -1259,7 +1306,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
 
         return $this->httpClient = new Client([
+            // Pool-level options consumed by ConnectionPool's periodic sweep:
+            // `timeout` bounds an in-use connection awaiting its response,
+            // `connect_timeout` bounds the handshake itself (vendor default 30s
+            // would outlive our wall-clock deadline — see the constant).
             'timeout' => self::HTTP_TIMEOUT_SEC,
+            'connect_timeout' => self::HTTP_CONNECT_TIMEOUT_SEC,
             'context' => self::tlsContext($this->verifyTls),
         ]);
     }
@@ -1277,6 +1329,23 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * proxy paths. Mirrors the estate idiom shipped for the same vendor
      * family by phlix-hub (519c0c0) and phlix-plugin-anilist (983a6e7).
      *
+     * ## TLS floor (crypto_method) — where it binds, honestly
+     *
+     * `crypto_method` declares a TLS 1.2/1.3 floor. Its operative force
+     * depends on the handshake path (probe-verified on this vendor):
+     * - Context-consumed paths (stream context honored at handshake, e.g.
+     *   tls://-style auto-negotiation): the floor BINDS — a below-floor
+     *   server is refused.
+     * - The vendored pooled path, where workerman performs a manual
+     *   stream_enable_crypto call with its own hardcoded async mask: the
+     *   ctx option is NOT consulted — there the mask plus host OpenSSL
+     *   policy is the operative floor. The declaration is a belt: it holds
+     *   the posture on any path that does read the context, and survives a
+     *   vendor switch to ctx-driven negotiation, without pretending to
+     *   force the wire on the manual path today.
+     * The floor applies to BOTH arms below: the self-hosted-proxy escape
+     * hatch relaxes peer AUTHENTICATION, never protocol version.
+     *
      * @param bool $verifyTls True to enforce certificate verification, false
      *     only for the documented self-hosted-proxy escape hatch.
      *
@@ -1290,6 +1359,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             'allow_self_signed' => !$verifyTls,
             'SNI_enabled' => true,
             'peer_name' => self::API_HOST,
+            'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
         ]];
     }
 

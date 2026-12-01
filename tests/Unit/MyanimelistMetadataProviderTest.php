@@ -2523,4 +2523,152 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->assertNotSame([], $provider->fetchAnimeMetadata(21));
         $this->assertCount(2, $provider->transportUrls, 're-enabled bridge must reach the transport');
     }
+
+    // -------------------------------------------------------------------------
+    // S-myanimelist-01 (phlix-myanimelist-003/-019/-027): enable-time logger
+    // wiring, contained registration last mile, disable-time client drop
+    // -------------------------------------------------------------------------
+
+    /**
+     * A PSR-3 logger that records every message it is handed, for asserting
+     * on the warning paths {@see MyanimelistMetadataProvider::onEnable()}
+     * lights up.
+     */
+    private function makeRecordingLogger(): \Psr\Log\AbstractLogger
+    {
+        return new class extends \Psr\Log\AbstractLogger {
+            /** @var list<string> */
+            public array $messages = [];
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                $this->messages[] = (string) $message;
+            }
+        };
+    }
+
+    /**
+     * phlix-myanimelist-003: onEnable() must pull the host PSR-3 logger out
+     * of the container and hand it to setLogger() — every
+     * $this->logger?-> warning in the HTTP/parse paths is dead code until
+     * this wiring lands.
+     */
+    public function test_on_enable_pulls_the_logger_from_the_container_and_stores_it(): void
+    {
+        $logger = $this->makeRecordingLogger();
+
+        $container = new class ($logger) implements ContainerInterface {
+            /** @var list<string> */
+            public array $fetched = [];
+
+            public function __construct(private readonly \Psr\Log\LoggerInterface $injected)
+            {
+            }
+
+            public function has(string $id): bool
+            {
+                return $id === \Psr\Log\LoggerInterface::class;
+            }
+
+            public function get(string $id)
+            {
+                $this->fetched[] = $id;
+
+                return $id === \Psr\Log\LoggerInterface::class ? $this->injected : null;
+            }
+        };
+
+        $provider = $this->makeProvider();
+        $provider->onEnable($container);
+
+        $this->assertContains(
+            \Psr\Log\LoggerInterface::class,
+            $container->fetched,
+            'onEnable() must resolve the host LoggerInterface from the container'
+        );
+        $this->assertSame(
+            $logger,
+            $this->readPrivate($provider, 'logger'),
+            'the resolved logger must land in the provider via setLogger()'
+        );
+    }
+
+    /**
+     * phlix-myanimelist-019: the registration last mile must not throw out
+     * of onEnable() — a container whose get() explodes on the manager
+     * resolution yields a logged warning line, not an aborted plugin boot.
+     */
+    public function test_registration_throw_from_container_get_is_caught_and_logged(): void
+    {
+        $logger = $this->makeRecordingLogger();
+        $managerClass = 'Phlix\\Media\\Metadata\\MetadataManager';
+
+        $container = new class ($logger, $managerClass) implements ContainerInterface {
+            public function __construct(
+                private readonly \Psr\Log\LoggerInterface $injected,
+                private readonly string $managerClass
+            ) {
+            }
+
+            public function has(string $id): bool
+            {
+                return $id === \Psr\Log\LoggerInterface::class || $id === $this->managerClass;
+            }
+
+            public function get(string $id)
+            {
+                if ($id === \Psr\Log\LoggerInterface::class) {
+                    return $this->injected;
+                }
+
+                throw new \RuntimeException('container boom: /home/secrets/.mal-token');
+            }
+        };
+
+        $provider = $this->makeProvider();
+
+        $provider->onEnable($container); // must not throw — containment IS the assertion
+
+        $joined = implode("\n", $logger->messages);
+        $this->assertStringContainsString(
+            'MetadataManager',
+            $joined,
+            'a contained registration failure must leave an audit line'
+        );
+        $this->assertStringContainsString(
+            'container boom',
+            $joined,
+            'the audit line must carry the exception summary'
+        );
+    }
+
+    /**
+     * phlix-myanimelist-027: onDisable() must drop the pooled HTTP client so
+     * a re-enabled SAME instance (the MAL-11 self-heal path) rebuilds its
+     * transport instead of inheriting a pool opened under the previous
+     * enable. Sockets are not actively closed (the vendor has no close API) —
+     * the reference drop is what the hook can honestly do.
+     */
+    public function test_on_disable_nulls_the_pooled_http_client(): void
+    {
+        $provider = $this->makeProvider();
+        $property = (new \ReflectionClass($provider))->getProperty('httpClient');
+        $property->setAccessible(true);
+
+        $stale = new \Workerman\Http\Client();
+        $property->setValue($provider, $stale);
+        $this->assertSame($stale, $property->getValue($provider));
+
+        $provider->onDisable();
+
+        $this->assertNull($property->getValue($provider), 'onDisable() must drop the pooled client');
+
+        $rebuilt = $this->invokePrivate($provider, 'getHttpClient', []);
+        $this->assertInstanceOf(\Workerman\Http\Client::class, $rebuilt);
+        $this->assertNotSame(
+            $stale,
+            $rebuilt,
+            'the client built after a disable must be fresh, not the pool of the previous enable'
+        );
+    }
 }

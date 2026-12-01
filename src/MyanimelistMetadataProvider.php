@@ -454,11 +454,36 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * instance that went through {@see onDisable()} and is enabled again
      * goes live instead of staying silently inert (MAL-11).
      *
+     * Then it pulls the host PSR-3 logger out of the container
+     * ({@see setLogger()}): every {@code $this->logger?->} call site in the
+     * HTTP/parse paths was dead code before this (phlix-myanimelist-003) —
+     * the unverified-TLS warning and each rate-limit/transport notice were
+     * emitted into null and vanished. A container that fails to resolve
+     * LoggerInterface is swallowed silently: the logger is by definition
+     * the thing that broke, so there is nothing left to report to, and
+     * onEnable() must not abort boot in any of the resident workers.
+     *
      * @param ContainerInterface $container Host PSR-11 container.
      */
     public function onEnable(ContainerInterface $container): void
     {
         $this->disabled = false;
+
+        // phlix-myanimelist-003: wire the host logger so the plugin's
+        // warning paths actually reach the log.
+        try {
+            if ($container->has(LoggerInterface::class)) {
+                $logger = $container->get(LoggerInterface::class);
+                if ($logger instanceof LoggerInterface) {
+                    $this->setLogger($logger);
+                }
+            }
+        } catch (\Throwable $e) {
+            // Nothing to log to: the logger itself failed to resolve, so
+            // the plugin boots unlogged exactly as it did before this
+            // wiring existed. Boot must not die over a broken binding.
+        }
+
         $this->registerWithMetadataManager($container);
     }
 
@@ -467,9 +492,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * adapter of this provider against it for the anime media type.
      *
      * The registration is best-effort: if the host does not expose a
-     * MetadataManager (e.g. a stripped CLI bootstrap) we log nothing and move
-     * on — onEnable() must not abort the whole plugin just because the registry
-     * is unavailable.
+     * MetadataManager (e.g. a stripped CLI bootstrap) we move on. Every
+     * other failure is CONTAINED — a throw from the container's get() in
+     * this last mile, or a registerProvider() blow-up, is logged as a
+     * one-line warning and swallowed (phlix-myanimelist-019): it must never
+     * escape {@see onEnable()} and abort plugin activation in a resident
+     * worker.
      *
      * This is legacy seam 1 of the two-seam registration model documented in
      * the class header (PG-175): it stays only while the server's
@@ -485,20 +513,30 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $managerClass = 'Phlix\\Media\\Metadata\\MetadataManager';
 
-        if (!$container->has($managerClass)) {
-            return;
-        }
+        try {
+            if (!$container->has($managerClass)) {
+                return;
+            }
 
-        $manager = $container->get($managerClass);
-        if (!is_object($manager) || !method_exists($manager, 'registerProvider')) {
-            return;
-        }
+            $manager = $container->get($managerClass);
+            if (!is_object($manager) || !method_exists($manager, 'registerProvider')) {
+                return;
+            }
 
-        $manager->registerProvider(
-            MyanimelistMetadataProviderAdapter::SOURCE_NAME,
-            $this->adapter(),
-            $this->supportedMediaTypes(),
-        );
+            $manager->registerProvider(
+                MyanimelistMetadataProviderAdapter::SOURCE_NAME,
+                $this->adapter(),
+                $this->supportedMediaTypes(),
+            );
+        } catch (\Throwable $e) {
+            // phlix-myanimelist-019: the last mile (container get +
+            // registerProvider) is contained and leaves an audit line
+            // instead of escaping into the boot path.
+            $this->logger?->warning(
+                'MAL plugin: registration with the host MetadataManager failed: '
+                . $this->scrubForLog($e->getMessage())
+            );
+        }
     }
 
     /**
@@ -705,6 +743,14 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * it along with its pool. The "no open sockets" claim that used to live
      * here was true only pre-first-request.
      *
+     * What the hook CAN still do about the transport is drop the reference
+     * (phlix-myanimelist-027): nulls in {@see $httpClient} so a re-enabled
+     * SAME instance (the MAL-11 self-healing path) cannot inherit a client
+     * whose pool was built under the previous enable — the next API call
+     * rebuilds it lazily. Sockets are still not actively closed (the vendor
+     * offers no close API); the detached client simply becomes collectable
+     * at the next GC instead of living on through re-enablement.
+     *
      * The hook ALSO closes the PG-171 lifecycle latch: the host-side
      * MetadataManager has no provider-removal API, so the adapter registered
      * by {@see onEnable()} survives this call and remains reachable by host
@@ -722,6 +768,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->disabled = true;
         $this->cache = [];
+        // phlix-myanimelist-027: drop the pooled client so a re-enabled
+        // same instance builds a fresh transport rather than reusing one
+        // opened under the previous enable.
+        $this->httpClient = null;
     }
 
     /**

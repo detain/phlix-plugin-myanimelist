@@ -119,6 +119,39 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private const SEARCH_LIMIT = 10;
 
     /**
+     * Minimum byte length of a query the live search door accepts.
+     *
+     * Mirrors the `strlen < 2` refusal the deprecated filename path applies
+     * in {@see extractAnimeName()} (phlix-myanimelist-011): both entry doors
+     * now share one stance, and neither hands the scorer a single-character
+     * query — which the length-delta bands would otherwise bind to whatever
+     * popular title happens to start with that letter ('g' scores 783 vs
+     * "Ghost in the Shell"). Byte length is deliberate parity with the
+     * mirrored guard: one multibyte character (>= 2 bytes) passes the door,
+     * exactly as the legacy path has always passed it. The scored half of
+     * the floor is {@see MIN_MATCH_SCORE}; the boundary table lives on
+     * {@see scoreSearchResults()}.
+     */
+    private const MIN_QUERY_LENGTH_BYTES = 2;
+
+    /**
+     * Minimum absolute score a non-exact candidate must reach for
+     * {@see scoreSearchResults()} to return it.
+     *
+     * The scorer used to accept ANY positive score, and with the bands being
+     * 800/600 minus |queryLen - titleLen|, "positive" only meant "shares a
+     * substring with a title at most 600 characters away" — a short query
+     * buried deep inside a rambling title won the lookup. The floor gives
+     * the contains band real teeth (accepted only while the title stays
+     * within 20 characters of the query length); the prefix band needs a
+     * 220-character delta to ever dip below it, so realistic prefixes are
+     * untouched. Exact (case-insensitive) matches bypass the floor entirely,
+     * and legitimate short queries such as the two-character "CB" synonym
+     * score in the 790s via the reverse-prefix band.
+     */
+    private const MIN_MATCH_SCORE = 580;
+
+    /**
      * HTTP request timeout in seconds.
      */
     private const HTTP_TIMEOUT_SEC = 10;
@@ -690,6 +723,15 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         $trimmed = trim($title);
         if ($trimmed === '') {
+            return null;
+        }
+
+        if (strlen($trimmed) < self::MIN_QUERY_LENGTH_BYTES) {
+            // Best-match floor, length half (phlix-myanimelist-011): the
+            // mirrored extractAnimeName() guard. A 1-char query can only
+            // win by luck against the length-delta scoring bands, so it is
+            // refused before transport. Boundary table on
+            // {@see scoreSearchResults()}.
             return null;
         }
 
@@ -1410,6 +1452,31 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * - Prefix match (query starts title): score = 800 - |query_len - title_len|
      * - Contains match (query inside title): score = 600 - |query_len - title_len|
      *
+     * Best-match floor (phlix-myanimelist-011) — the boundary table. Bands
+     * subtract only the length delta from 800/600, so ANY positive score
+     * used to win; the floor gates both doors and every band:
+     *
+     * | trimmed query < 2 bytes  | refused at the live door        |
+     * |                          | ({@see findIdByTitle()}) — the  |
+     * |                          | mirrored extractAnimeName()     |
+     * |                          | guard; 'g' would otherwise      |
+     * |                          | score 783 vs "Ghost in the      |
+     * |                          | Shell" via the prefix band.     |
+     * | exact title match        | immediate winner, floor-exempt. |
+     * | prefix / reverse-prefix  | accepted at >= 580 (needs a     |
+     * |                          | 220-char delta to fail — no     |
+     * |                          | realistic title is that far).   |
+     * | contains / rev-contains  | accepted at >= 580: title must  |
+     * |                          | stay within 20 chars of the     |
+     * |                          | query; deep junk ('gto' inside  |
+     * |                          | a 28-char title, 600-25=575)    |
+     * |                          | now returns null.               |
+     * | best score < 580         | null — no confident match.      |
+     *
+     * {@see MIN_QUERY_LENGTH_BYTES} and {@see MIN_MATCH_SCORE} are the two
+     * halves of this floor; 2-char legitimate titles and synonyms (e.g. the
+     * "CB" reverse-prefix at 790) sit far above both lines.
+     *
      * Response shape: `{ "data": [ { "node": { "id", "title", "alternative_titles": {en, ja, synonyms} } }, ... ] }`.
      *
      * @param array<string, mixed> $response Decoded search JSON from MAL.
@@ -1486,7 +1553,9 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             }
         }
 
-        return $bestScore > 0 ? $bestId : null;
+        // Floor half (phlix-myanimelist-011): accept only a confident score,
+        // not "any positive score" — see the boundary table above.
+        return $bestScore >= self::MIN_MATCH_SCORE ? $bestId : null;
     }
 
     /**

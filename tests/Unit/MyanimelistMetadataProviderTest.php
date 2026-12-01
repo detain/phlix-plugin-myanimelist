@@ -731,6 +731,53 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->assertSame(5, $result);
     }
 
+    /**
+     * Best-match floor, score half (phlix-myanimelist-011): the scorer used
+     * to accept ANY positive score; contains-band junk deep inside long
+     * titles now returns null. Two-sided at the exact boundary (delta 20 →
+     * 580 accepted, delta 21 → 579 rejected), with the contains position
+     * kept off the title start so only the contains band can fire.
+     */
+    public function test_score_search_results_floor_rejects_deep_contains(): void
+    {
+        /** @var array<string, mixed> $atFloor */
+        $atFloor = ['data' => [
+            ['node' => ['id' => 7, 'title' => 'xxabc' . str_repeat('x', 18), 'alternative_titles' => []]],
+        ]];
+        /** @var array<string, mixed> $belowFloor */
+        $belowFloor = ['data' => [
+            ['node' => ['id' => 8, 'title' => 'xxabc' . str_repeat('x', 19), 'alternative_titles' => []]],
+        ]];
+
+        $provider = $this->makeProvider();
+
+        // 23-char title vs 3-char query: delta 20 → contains score 580 = floor.
+        $this->assertSame(7, $this->invokePrivate($provider, 'scoreSearchResults', [$atFloor, 'abc']));
+        // 24-char title: delta 21 → 579 < floor → no confident match.
+        $this->assertNull($this->invokePrivate($provider, 'scoreSearchResults', [$belowFloor, 'abc']));
+    }
+
+    /**
+     * Exact matches are floor-exempt (boundary table): a short exact hit
+     * wins outright even while another candidate's deep-contains score sits
+     * below the floor.
+     */
+    public function test_score_search_results_exact_match_bypasses_floor(): void
+    {
+        $decoded = [
+            'data' => [
+                ['node' => ['id' => 1, 'title' => 'xxab' . str_repeat('x', 19), 'alternative_titles' => []]],
+                ['node' => ['id' => 2, 'title' => 'AB', 'alternative_titles' => []]],
+            ],
+        ];
+
+        // Node 1 only deep-contains 'ab' (delta 21 → 579, below floor);
+        // node 2's title IS the query — the exact band returns it directly.
+        $result = $this->invokePrivate($this->makeProvider(), 'scoreSearchResults', [$decoded, 'ab']);
+
+        $this->assertSame(2, $result);
+    }
+
     // -------------------------------------------------------------------------
     // parseAnimeResponse
     // -------------------------------------------------------------------------
@@ -1820,6 +1867,49 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->assertNull($provider->findIdByTitle(''));
         $this->assertNull($provider->findIdByTitle('   '));
         $this->assertNull($provider->findIdByTitle("\t\n"));
+    }
+
+    /**
+     * Best-match floor, door half (phlix-myanimelist-011): a query shorter
+     * than MIN_QUERY_LENGTH_BYTES (2 bytes after trim) is refused before any
+     * HTTP request, mirroring the guard the deprecated filename path has
+     * always applied in extractAnimeName(). Two-sided: the 1-char 'g' that
+     * used to score 783 against "Ghost in the Shell" via the prefix band is
+     * now null, while legitimate 2-char queries still reach the scorer.
+     */
+    public function test_find_id_by_title_refuses_one_character_queries(): void
+    {
+        $provider = new class(['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            /** @var array<int, string> */
+            public array $queries = [];
+
+            /**
+             * @param array<string, mixed> $settings
+             */
+            public function __construct(array $settings)
+            {
+                parent::__construct($settings);
+            }
+
+            protected function httpGetJson(string $url): ?array
+            {
+                $this->queries[] = $url;
+
+                return ['data' => [
+                    ['node' => ['id' => 20, 'title' => 'Ghost in the Shell', 'alternative_titles' => []]],
+                ]];
+            }
+        };
+
+        // The finding's headline case: 'g' bound "Ghost in the Shell" with
+        // confidence. It must now be null AND must never touch transport.
+        $this->assertNull($provider->findIdByTitle('g'));
+        $this->assertSame([], $provider->queries);
+
+        // Boundary, other side: the 2-char prefix of the same title passes
+        // the door and still wins via the prefix band (800 - 16 = 784).
+        $this->assertSame(20, $provider->findIdByTitle('gh'));
+        $this->assertCount(1, $provider->queries);
     }
 
     /**

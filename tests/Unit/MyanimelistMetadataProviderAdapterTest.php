@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Unit Myanimelistmetadataprovideradaptertest.
+ * Unit tests for the MyAnimeList metadata provider adapter (host-interface bridge).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT

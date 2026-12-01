@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Unit MyanimelistTransportTest.
+ * Unit tests for the MyAnimeList metadata provider HTTP transport path.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -30,8 +30,9 @@ use Workerman\Http\Response;
  *
  * PG-177: `httpGetJson()` is the provider's deliberate protected
  * test-override seam — the only protected method on the class — so this
- * suite reaches it through the visible {@see TransportDriver} wrapper
- * instead of reflection-by-string. Genuinely-private collaborators
+ * suite reaches it through {@see self::makeDriver()}'s anonymous subclass,
+ * which overrides the seam in place rather than widening visibility in a
+ * named wrapper. Genuinely-private collaborators
  * (`requestAndWait`, `getHttpClient`, `findIdByTitleInternal`) keep
  * reflection, the timing closures (`clock`, `timerSleep`, `waitTick`) are
  * injected through the visible @internal seams added by PG-178, and only the
@@ -49,16 +50,17 @@ final class MyanimelistTransportTest extends TestCase
      *
      * @param array<string, Response> $responses URL-substring => Response.
      *
-     * The instance is the file-local {@see TransportDriver} subclass, so
-     * tests reach the protected httpGetJson seam through a visible method
-     * rather than reflection-by-string (PG-177). The timing closures go
+     * The instance is the anonymous-subclass driver from
+     * {@see self::makeDriver()}, which overrides the protected httpGetJson
+     * seam in place so tests drive the real transport without
+     * reflection-by-string (PG-177). The timing closures go
      * through the @internal seams (PG-178); only the private-parent
      * `httpClient` injection below still reflects MyanimelistMetadataProvider
      * itself.
      */
-    private function makeProvider(array $responses): TransportDriver
+    private function makeProvider(array $responses): MyanimelistMetadataProvider
     {
-        $provider = new TransportDriver(['client_id' => 'test-id']);
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
 
         $fakeClient = new class ($responses) extends Client {
             /** @var array<string, Response> */
@@ -131,7 +133,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(200, [], $body),
         ]);
 
-        $result = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $this->assertIsArray($result);
         $this->assertSame(1, $result['id']);
@@ -149,8 +151,8 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(200, [], '{"id":42,"title":"Trigun"}'),
         ]);
 
-        $first = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/42');
-        $second = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/42');
+        $first = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/42');
+        $second = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/42');
 
         $this->assertIsArray($first);
         $this->assertSame(42, $first['id']);
@@ -167,7 +169,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(404, [], '{"error":"not_found"}'),
         ]);
 
-        $result = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/999999');
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/999999');
 
         $this->assertNull($result);
     }
@@ -181,7 +183,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(200, [], 'not json at all'),
         ]);
 
-        $result = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $this->assertNull($result);
     }
@@ -271,7 +273,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(429, ['Retry-After' => '2'], '{}'),
         ]);
 
-        $result = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
         $this->assertNull($result);
 
         $ref = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'retryAfterUntil');
@@ -296,7 +298,7 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $provider = new TransportDriver(['client_id' => 'test-id']);
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
 
         $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
         $httpClient = $ref->getProperty('httpClient');
@@ -328,7 +330,7 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $provider = new TransportDriver(['client_id' => 'test-id']);
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
 
         $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
         $httpClient = $ref->getProperty('httpClient');
@@ -364,7 +366,7 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $provider = new TransportDriver(['client_id' => 'test-id']);
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
 
         $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
         $httpClient = $ref->getProperty('httpClient');
@@ -414,7 +416,7 @@ final class MyanimelistTransportTest extends TestCase
     public function test_request_and_wait_never_carries_phantom_verify_ssl_option(): void
     {
         foreach ([[], ['use_ssl_verification' => false], ['use_ssl_verification' => true]] as $extra) {
-            $provider = new TransportDriver(['client_id' => 'test-id'] + $extra);
+            $provider = $this->makeDriver(['client_id' => 'test-id'] + $extra);
 
             $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
             $httpClient = $ref->getProperty('httpClient');
@@ -468,7 +470,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(503, [], '{"error":"service_unavailable"}'),
         ]);
 
-        $result = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $this->assertNull($result);
     }
@@ -479,7 +481,7 @@ final class MyanimelistTransportTest extends TestCase
      */
     public function test_http_get_json_does_not_cache_error_response(): void
     {
-        $provider = new TransportDriver(['client_id' => 'test-id']);
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
 
         $callCount = 0;
         $fakeClient = new class ($callCount) extends Client {
@@ -527,11 +529,11 @@ final class MyanimelistTransportTest extends TestCase
         });
 
         // First call returns 503 -> null
-        $result1 = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $result1 = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
         $this->assertNull($result1);
 
         // Second call with same URL should make a fresh request (not cached error)
-        $result2 = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $result2 = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
         $this->assertNotNull($result2);
         $this->assertSame(1, $result2['id']);
     }
@@ -553,7 +555,7 @@ final class MyanimelistTransportTest extends TestCase
      */
     public function test_request_and_wait_sends_client_id_header_under_its_real_name(): void
     {
-        $provider = new TransportDriver(['client_id' => 'test-id']);
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
 
         $fakeClient = new class extends Client {
             private array $capturedOptions = [];
@@ -629,7 +631,7 @@ final class MyanimelistTransportTest extends TestCase
      */
     private function dialedSslContext(array $settings, ?\Psr\Log\LoggerInterface $logger = null): array
     {
-        $provider = new TransportDriver($settings);
+        $provider = $this->makeDriver($settings);
         if ($logger !== null) {
             $provider->setLogger($logger);
         }
@@ -745,8 +747,8 @@ final class MyanimelistTransportTest extends TestCase
         $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'verifyTls');
         $prop->setAccessible(true);
 
-        $this->assertTrue($prop->getValue(new TransportDriver(['client_id' => 'test-id'])));
-        $this->assertFalse($prop->getValue(new TransportDriver(
+        $this->assertTrue($prop->getValue($this->makeDriver(['client_id' => 'test-id'])));
+        $this->assertFalse($prop->getValue($this->makeDriver(
             ['client_id' => 'test-id', 'use_ssl_verification' => false]
         )));
         $this->assertFalse(
@@ -861,7 +863,7 @@ final class MyanimelistTransportTest extends TestCase
      */
     public function test_request_and_wait_refuses_redirects_so_the_client_id_never_leaves_the_api_host(): void
     {
-        $provider = new TransportDriver(['client_id' => 'test-id']);
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
 
         $fakeClient = new class extends Client {
             private array $capturedOptions = [];
@@ -957,7 +959,7 @@ final class MyanimelistTransportTest extends TestCase
         ]);
 
         $this->assertNull(
-            $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1')
+            $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1')
         );
     }
 
@@ -969,7 +971,7 @@ final class MyanimelistTransportTest extends TestCase
      */
     public function test_cache_entry_is_fresh_within_the_ttl_and_refetched_after(): void
     {
-        $provider = new TransportDriver(['client_id' => 'test-id']);
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
 
         $now = 1_760_000_000.0;
 
@@ -1009,24 +1011,24 @@ final class MyanimelistTransportTest extends TestCase
 
         $url = 'https://api.myanimelist.net/v2/anime/1';
 
-        $first = $provider->driveHttpGetJson($url);
+        $first = $provider->httpGetJson($url);
         $this->assertSame('Generation 1', $first['title']);
         $this->assertSame(1, $fakeClient->requests);
 
         // +3540s: still inside the 3600s window — served from cache, zero requests.
         $now += 3540.0;
-        $cached = $provider->driveHttpGetJson($url);
+        $cached = $provider->httpGetJson($url);
         $this->assertSame('Generation 1', $cached['title']);
         $this->assertSame(1, $fakeClient->requests);
 
         // +60s more: past the window — refetched, and the fresh body replaces the entry.
         $now += 60.0;
-        $refetched = $provider->driveHttpGetJson($url);
+        $refetched = $provider->httpGetJson($url);
         $this->assertSame('Generation 2', $refetched['title']);
         $this->assertSame(2, $fakeClient->requests);
 
         // And the replacement is cached again: a third call at the same time is free.
-        $again = $provider->driveHttpGetJson($url);
+        $again = $provider->httpGetJson($url);
         $this->assertSame('Generation 2', $again['title']);
         $this->assertSame(2, $fakeClient->requests);
     }
@@ -1052,7 +1054,7 @@ final class MyanimelistTransportTest extends TestCase
         }
         $cacheProp->setValue($provider, $seed);
 
-        $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/7');
+        $provider->httpGetJson('https://api.myanimelist.net/v2/anime/7');
 
         /** @var array<string, array{0: array<string, mixed>, 1: float}> $cache */
         $cache = $cacheProp->getValue($provider);
@@ -1070,7 +1072,7 @@ final class MyanimelistTransportTest extends TestCase
      */
     public function test_search_request_omits_nsfw_parameters(): void
     {
-        $provider = new TransportDriver(['client_id' => 'test-id']);
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
 
         $fakeClient = new class () extends Client {
             public ?string $lastUrl = null;
@@ -1145,7 +1147,7 @@ final class MyanimelistTransportTest extends TestCase
             ]);
             $provider->setLogger($logger);
 
-            $result = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+            $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
             if ($level === null) {
                 $this->assertIsArray($result, 'the 2xx control must succeed');
@@ -1187,7 +1189,7 @@ final class MyanimelistTransportTest extends TestCase
             }
         );
 
-        $provider = new TransportDriver(['client_id' => 'test-id']);
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
 
         // Two failure vectors reach requestAndWait(): an exception thrown
         // synchronously out of Client::request(), and the async `error`
@@ -1281,7 +1283,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $when], '{}'),
         ]);
 
-        $this->assertNull($provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1'));
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
 
         $until = $this->retryAfterUntil($provider);
         $now = microtime(true);
@@ -1298,7 +1300,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $when], '{}'),
         ]);
 
-        $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $until = $this->retryAfterUntil($provider);
         $now = microtime(true);
@@ -1315,7 +1317,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $when], '{}'),
         ]);
 
-        $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $until = $this->retryAfterUntil($provider);
         $now = microtime(true);
@@ -1330,7 +1332,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(429, ['Retry-After' => 'notadate'], '{}'),
         ]);
 
-        $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $until = $this->retryAfterUntil($provider);
         $now = microtime(true);
@@ -1363,7 +1365,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $corrupt], '{}'),
         ]);
 
-        $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $until = $this->retryAfterUntil($provider);
         $now = microtime(true);
@@ -1421,7 +1423,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(200, ['Content-Length' => (string) ($cap + 1)], '{"id":1}'),
         ]);
 
-        $this->assertNull($provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1'));
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
         $this->assertSame([], $this->cacheOf($provider), 'a rejected body must never enter the cache');
     }
 
@@ -1441,7 +1443,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(200, [], $oversize),
         ]);
 
-        $this->assertNull($provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1'));
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
         $this->assertSame([], $this->cacheOf($provider));
     }
 
@@ -1460,7 +1462,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(200, [], $exact),
         ]);
 
-        $result = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $this->assertIsArray($result);
         $this->assertSame(1, $result['id']);
@@ -1485,7 +1487,7 @@ final class MyanimelistTransportTest extends TestCase
         $provider = $this->makeProvider(['api.myanimelist.net' => $response]);
         $provider->setLogger($logger);
 
-        $this->assertNull($provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1'));
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
         $this->assertSame([], $this->cacheOf($provider));
 
         return $warnings;
@@ -1553,7 +1555,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(200, [], '[{"id":1},{"id":2}]'),
         ]);
 
-        $this->assertNull($provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1'));
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
         $this->assertSame([], $this->cacheOf($provider), 'a list body must never be cached or stamped as an object');
     }
 
@@ -1569,7 +1571,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(200, [], '{}'),
         ]);
 
-        $this->assertNull($provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1'));
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
         $this->assertSame([], $this->cacheOf($provider));
     }
 
@@ -1584,7 +1586,7 @@ final class MyanimelistTransportTest extends TestCase
             'api.myanimelist.net' => new Response(200, [], '{"data":[]}'),
         ]);
 
-        $result = $provider->driveHttpGetJson('https://api.myanimelist.net/v2/anime/1');
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $this->assertIsArray($result);
         $this->assertSame([], $result['data']);
@@ -1601,25 +1603,26 @@ final class MyanimelistTransportTest extends TestCase
 
         return $value;
     }
-}
-
-/**
- * File-local test driver (PG-177).
- *
- * Exposes ONE visible wrapper around the provider's protected
- * httpGetJson seam so this suite drives the real transport without
- * reflection-by-string. The class adds no behavior — production test
- * doubles in the provider suite override the same seam the same way, which
- * is the load-bearing reason the method is protected and the provider class
- * is not final.
- */
-final class TransportDriver extends MyanimelistMetadataProvider
-{
     /**
-     * @return array<string, mixed>|null
+     * Build a transport driver: an anonymous subclass that overrides the
+     * protected httpGetJson seam IN PLACE, delegating to the parent's real
+     * implementation — the anonymous-subclass idiom the testing rules
+     * prescribe, with no named visibility-widening wrapper class (PG-177).
+     * Tests call httpGetJson() directly on the returned instance to drive
+     * the genuine transport path without reflection-by-string.
+     *
+     * @param array<string, mixed> $settings Provider settings.
      */
-    public function driveHttpGetJson(string $url): ?array
+    private function makeDriver(array $settings): MyanimelistMetadataProvider
     {
-        return $this->httpGetJson($url);
+        return new class($settings) extends MyanimelistMetadataProvider {
+            /**
+             * @return array<string, mixed>|null
+             */
+            public function httpGetJson(string $url): ?array
+            {
+                return parent::httpGetJson($url);
+            }
+        };
     }
 }

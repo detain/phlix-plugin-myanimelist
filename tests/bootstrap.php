@@ -1,15 +1,6 @@
 <?php
 
 /**
- * Bootstrap.
- *
- * @copyright 2026 Joe Huss <detain@interserver.net>
- * @license   MIT
- */
-
-declare(strict_types=1);
-
-/**
  * Test bootstrap for phlix-plugin-myanimelist.
  *
  * Requires Composer's autoloader. The plugin depends on detain/phlix-shared
@@ -28,7 +19,12 @@ declare(strict_types=1);
  *
  * Keep this signature byte-for-byte in sync with
  * phlix-server/src/Media/Metadata/MetadataProviderInterface.php.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
  */
+
+declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 

@@ -28,6 +28,10 @@ Every request carries an `X-MAL-CLIENT-ID` header with your MAL Client ID.
   timer — `Workerman\Timer::sleep()` is used directly for rate-limit pauses),
   `detain/phlix-shared`, `psr/container`,
   `psr/log` — see `composer.json` (which is why Install step 4 runs `composer install`).
+  The async HTTP wait and the rate-limit pauses additionally rely on the
+  **Swoole coroutine runtime hooks** (`ext-swoole`, suggested in
+  `composer.json`) being active in the resident worker; unhooked, both are
+  real blocking calls — see *Coroutine regime gate* under Limitations.
 
 ## Install
 
@@ -119,6 +123,17 @@ Like the adapter-routed bridge calls, it honors the PG-171 disable latch: after
   a `Retry-After` on 429/503 is honored
   but clamped to 300s (non-finite header values fall back to the default
   interval) so one pathological response can never park a resident worker
+  (the pause yields to the event loop only under Swoole runtime hooks; in an
+  unhooked worker the regime gate below refuses the lookup before a pause is
+  ever scheduled)
+- **Coroutine regime gate**: every cooperative timing above assumes the Swoole
+  runtime hooks (`ext-swoole`) are active in the resident worker — without
+  them `usleep` and `Timer::sleep()` are real blocking calls. The provider
+  probes the regime once per enable; in an unhooked runtime every MAL lookup
+  is refused fail-fast — a single logged warning, no request, no wait loop,
+  no sleep — instead of burning ~11s of worker time per query (fresh cache
+  hits are still served). Run the server with coroutine hooks enabled or
+  disable this plugin
 - **Caching**: decoded 2xx bodies are cached per URL for 1h (TTL) with the
   cache capped at 512 entries (oldest evicted); the cache is also dropped on
   disable, so bodies fetched under a rotated `client_id` are not replayed

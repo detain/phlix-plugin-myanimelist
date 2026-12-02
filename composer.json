@@ -20,6 +20,9 @@
         "phpstan/phpstan": "^2.2",
         "phpunit/phpunit": "^12.5"
     },
+    "suggest": {
+        "ext-swoole": "Required at runtime for the Swoole coroutine hooks that keep MAL lookups non-blocking; without them the provider refuses lookups (with a single logged warning) instead of parking the resident worker."
+    },
     "autoload": {
         "psr-4": {
             "Phlix\\Myanimelist\\": "src/"

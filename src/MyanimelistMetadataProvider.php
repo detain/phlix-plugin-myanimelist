@@ -37,6 +37,12 @@ use Workerman\Timer;
  *   fleet-wide. `Retry-After` back-off from 429/503 is clamped to a finite
  *   cap so a resident worker can never be parked by an arbitrarily large
  *   header
+ * - Coroutine-regime detection (phlix-myanimelist-001): the rate limiter and
+ *   the async wait are only non-blocking under Swoole runtime hooks; the
+ *   regime is probed ONCE per enable cycle and an unhooked worker is refused
+ *   fail-fast — a single warning, every MAL lookup short-circuits to
+ *   no-result instead of burning the request deadline or sleeping up to the
+ *   back-off cap on the worker's own thread
  * - In-memory response caching — identical URLs are served from memory while
  *   fresh (1-hour TTL) and the cache is capped (512 entries, oldest evicted),
  *   so a resident worker's view of MAL cannot freeze at a stale snapshot
@@ -377,6 +383,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * Sleep function for rate-limit delays. Allows injection of a no-op or
      * fake in tests when Workerman's Timer is not available.
      *
+     * The default (`Timer::sleep`) is only non-blocking under a coroutine
+     * runtime; in an UNHOOKED worker it parks the process for the full delay
+     * (up to MAX_RETRY_AFTER_SEC). That regime is refused upstream by
+     * {@see coroutineHooksActive()} in {@see httpGetJson()} — the sleep is
+     * never reached on a real unhooked worker (phlix-myanimelist-001).
+     *
      * @var \Closure(float): void
      */
     private \Closure $timerSleep;
@@ -388,9 +400,38 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * (see phlix-server/CLAUDE.md "Async Patterns"). Injectable so tests can
      * drive the loop deterministically with a no-op.
      *
+     * Without the hook the tick blocks the worker outright: a full
+     * HTTP_TIMEOUT_SEC+1 deadline loop is ~11 seconds of hard stall. That
+     * regime is refused upstream by {@see coroutineHooksActive()} in
+     * {@see httpGetJson()} (phlix-myanimelist-001).
+     *
      * @var \Closure(): void
      */
     private \Closure $waitTick;
+
+    /**
+     * One-shot probe for the Swoole coroutine-hook regime this provider's
+     * async model (waitTick yield + Timer::sleep) depends on.
+     *
+     * Defaults to {@see detectCoroutineHooks()}; injectable so tests drive
+     * both regimes through the real transport paths (phlix-myanimelist-001).
+     *
+     * @var \Closure(): bool
+     */
+    private \Closure $coroutineHooksProbe;
+
+    /**
+     * Memo for {@see coroutineHooksActive()} — null until first evaluated.
+     * The regime is boot-pinned server-side (hooks are installed before any
+     * lookup can run), so it is measured once and never re-polled.
+     */
+    private ?bool $coroutineHooksActiveMemo = null;
+
+    /**
+     * Whether the unhooked-regime refusal warning has been emitted for the
+     * current enable cycle — the gate warns once, then refuses silently.
+     */
+    private bool $coroutineRefusalLogged = false;
 
     /**
      * Shared HTTP client instance for connection pooling.
@@ -481,6 +522,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             // 1ms; hooked by the Swoole runtime to yield to the event loop.
             usleep((int) (self::WAIT_INTERVAL_SEC * 1_000_000));
         };
+        $this->coroutineHooksProbe = static fn (): bool => self::detectCoroutineHooks();
     }
 
     /**
@@ -529,6 +571,23 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
 
     /**
+     * Visible test seam for the coroutine-regime probe (phlix-myanimelist-001)
+     * — NOT plugin API.
+     *
+     * Lets tests drive both regimes (hooks absent / hooks present) through
+     * the REAL httpGetJson body without a Swoole installation. Replaces the
+     * probe and clears the one-shot memo so the new value takes effect on
+     * the next lookup.
+     *
+     * @param \Closure(): bool $probe
+     */
+    public function setCoroutineHooksProbeForTest(\Closure $probe): void
+    {
+        $this->coroutineHooksProbe = $probe;
+        $this->coroutineHooksActiveMemo = null;
+    }
+
+    /**
      * Called by the loader once when the plugin is enabled — and, once
      * boot-time activation (plan_plugins F1) lands, on every worker start
      * across all ~14 resident workers.
@@ -562,6 +621,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     public function onEnable(ContainerInterface $container): void
     {
         $this->disabled = false;
+
+        // phlix-myanimelist-001: a (re-)enable re-measures the regime and
+        // gets a fresh refusal-warning budget — one warning per enable
+        // cycle, not one per process lifetime.
+        $this->coroutineHooksActiveMemo = null;
+        $this->coroutineRefusalLogged = false;
 
         // phlix-myanimelist-003: wire the host logger so the plugin's
         // warning paths actually reach the log.
@@ -997,6 +1062,14 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * no reliance on a suspend return value, no "populate on the next call"
      * cache side-effect.
      *
+     * Order of legs: fresh cache hit → coroutine-regime gate
+     * ({@see coroutineHooksActive()}) → rate limiter → transport. The gate is
+     * the fail-fast for unhooked runtimes (phlix-myanimelist-001): below it
+     * every wait leg (the deadline-loop tick and the rate-limit sleep) blocks
+     * the resident worker outright, so an unhooked worker is refused with one
+     * warning instead of burning 11 s per lookup / up to the back-off cap per
+     * 429. Cache hits stay served — reading memory never blocks.
+     *
      * @param string $url Absolute MAL API URL (already query-encoded).
      *
      * @return array<string, mixed>|null Decoded JSON object or null on
@@ -1023,6 +1096,32 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             unset($this->cache[$cacheKey]);
         }
 
+        // phlix-myanimelist-001: coroutine-regime gate. Every wait leg below
+        // (enforceRateLimit's Timer::sleep and requestAndWait's deadline-loop
+        // tick) assumes runtime hooks make blocking calls yield; without them
+        // a lookup parks the RESIDENT worker — 11 s per call, up to
+        // MAX_RETRY_AFTER_SEC per recorded back-off — instead of honoring the
+        // non-blocking MetadataSourceInterface contract. Refuse the regime
+        // once, loudly, and short-circuit: getHttpClient() is only reachable
+        // past this gate, so a real unhooked worker never builds a client and
+        // the refusal is stable. A non-null client here means either a
+        // hermetic test double (which replaces the blocking primitives) or an
+        // already-live hooked regime (hooks are boot-pinned before the first
+        // lookup server-side) — both are safe, the gate is for neither.
+        if (!$this->coroutineHooksActive() && $this->httpClient === null) {
+            if (!$this->coroutineRefusalLogged) {
+                $this->coroutineRefusalLogged = true;
+                $this->logger?->warning(
+                    'myanimelist metadata disabled: coroutine runtime hooks are not active'
+                    . ' (ext-swoole with the runtime hooks enabled is required); MAL lookups'
+                    . ' are refused instead of blocking the resident worker — enable the'
+                    . ' server coroutine runtime or disable this plugin'
+                );
+            }
+
+            return null;
+        }
+
         $this->enforceRateLimit();
 
         $response = $this->requestAndWait($url);
@@ -1036,6 +1135,50 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
 
     /**
+     * Whether the Swoole coroutine-hook regime this provider's async model
+     * requires is active — measured ONCE per enable cycle via the probe
+     * seam, then memoized (phlix-myanimelist-001).
+     *
+     * The memo is what makes this a fail-FAST gate: the regime is fixed at
+     * server boot, so there is nothing to re-poll and no per-lookup cost
+     * beyond a bool read.
+     */
+    private function coroutineHooksActive(): bool
+    {
+        return $this->coroutineHooksActiveMemo ??= ($this->coroutineHooksProbe)();
+    }
+
+    /**
+     * Default regime probe: honest detection of the two documented UNHOOKED
+     * server states (phlix-myanimelist-001) —
+     *
+     *   (a) ext-swoole absent: start.php logs "coroutine runtime will not be
+     *       active" and Workerman runs its plain Select loop; and
+     *   (b) ext-swoole present but the server installed no runtime hooks
+     *       (`coroutine.enabled => false`): blocking calls stay blocking.
+     *
+     * Hooked runtimes report non-zero hook flags. The class name is assembled
+     * at runtime so the swoole-less CI phpstan (src-only, level 9) never
+     * resolves an extension-conditional symbol — the same string-class idiom
+     * {@see registerWithMetadataManager()} uses for host lookups.
+     */
+    private static function detectCoroutineHooks(): bool
+    {
+        if (!extension_loaded('swoole')) {
+            return false;
+        }
+
+        $runtimeClass = implode('\\', ['Swoole', 'Runtime']);
+        if (!class_exists($runtimeClass)) {
+            return false;
+        }
+
+        $flags = $runtimeClass::getHookFlags();
+
+        return is_int($flags) && $flags > 0;
+    }
+
+    /**
      * Issue an async HTTP GET and cooperatively wait for the response.
      *
      * This is the canonical CLAUDE.md pattern: the async client is handed
@@ -1044,6 +1187,11 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * (never a blocking `sleep()`) until the flag is set or the timeout
      * budget is exhausted. The resolved {@see Response} (or null on
      * transport error / timeout) is returned directly to the caller.
+     *
+     * The yields are HOOK-CONDITIONAL: without Swoole runtime hooks the tick
+     * is a real blocking usleep (phlix-myanimelist-001). This method's only
+     * call path is {@see httpGetJson()}, whose regime gate refuses unhooked
+     * workers before reaching here (hermetic doubles may replace the tick).
      *
      * @param string $url Full URL to request.
      *
@@ -1473,7 +1621,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      *
      * Uses the injected sleep (Workerman's Timer::sleep() by default) so the
      * pause yields to the event loop rather than blocking the worker under the
-     * Swoole runtime.
+     * Swoole runtime. The yield is HOOK-CONDITIONAL (phlix-myanimelist-001):
+     * unhooked workers are refused upstream by the regime gate in
+     * {@see httpGetJson()} — this method's only call path — so a real 429
+     * back-off can never park a worker for the delay on its own thread.
      *
      * @return void
      */

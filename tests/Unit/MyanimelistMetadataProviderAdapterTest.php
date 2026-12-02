@@ -37,9 +37,14 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
      * Build a provider with an in-object probe that returns controlled MAL
      * API responses without touching the network.
      *
-     * @param array<string, array<string, mixed>|null> $probe Map of URL suffix
-     *        => decoded JSON (or null for failure). The probe is checked first
-     *        in httpGetJson() before the real cache/path logic runs.
+     * The probe is keyed by URL prefix and consulted for every request the
+     * provider makes. A request that matches no key throws — it must never
+     * fall through to the transport, where a fake-client error would look
+     * like a genuine API failure and mis-keyed fixtures would ride the
+     * silent-null result vacuously (phlix-myanimelist-007).
+     *
+     * @param array<string, array<string, mixed>|null> $probe Map of URL prefix
+     *        => decoded JSON (or null for failure).
      */
     private function makeProviderWithProbe(array $probe): MyanimelistMetadataProvider
     {
@@ -49,6 +54,9 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
             /** @var array<string, array<string, mixed>|null> */
             private array $probe;
 
+            /** @var list<string> Every URL the provider code asked the harness for. */
+            public array $requestedUrls = [];
+
             public function __construct(array $settings, array $probe)
             {
                 parent::__construct($settings);
@@ -57,19 +65,29 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
 
             protected function httpGetJson(string $url): ?array
             {
+                $this->requestedUrls[] = $url;
                 foreach ($this->probe as $prefix => $response) {
                     if (str_starts_with($url, $prefix)) {
                         return $response;
                     }
                 }
-                // No probe match — delegate to parent (uses injected fake HTTP client)
-                return parent::httpGetJson($url);
+                // No probe match — a mis-keyed fixture, not an API failure.
+                // Name the offender and the registered keys so the test goes
+                // red loudly instead of inheriting a silent empty result.
+                throw new \RuntimeException(
+                    'Probe harness received an unmatched request for URL: ' . $url
+                    . ' (registered probe keys: ' . ($this->probe === [] ? 'none' : implode(' | ', array_keys($this->probe))) . ')'
+                );
             }
         };
 
-        // Inject a fake HTTP client that matches probe URLs and returns canned responses
-        // (same pattern as MyanimelistTransportTest uses). Also noop the timer so
-        // enforceRateLimit() doesn't call Timer::sleep() which requires Workerman.
+        // Inject a fake HTTP client as a last-resort safety net (same pattern
+        // as MyanimelistTransportTest uses): the probe override answers every
+        // request or throws before the parent transport is ever consulted, so
+        // this client should be unreachable — but if a future code path calls
+        // getHttpClient() directly it must still never open a real socket.
+        // Also noop the timer so enforceRateLimit() doesn't call Timer::sleep()
+        // which requires Workerman.
         $fakeClient = new class ($probe) extends \Workerman\Http\Client {
             /** @var array<string, array<string, mixed>|null> */
             private array $probe;
@@ -198,7 +216,19 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
 
     public function test_get_details_with_invalid_external_id_returns_empty(): void
     {
-        $provider = $this->makeProviderWithProbe([]);
+        // Spy on the enrichment door: a bypassed parseMalId() guard must go
+        // red on the fetch-count assert, not silently ride the provider's
+        // own second guard down to an empty result (phlix-myanimelist-008).
+        $provider = new class (['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            public int $fetchCount = 0;
+
+            public function fetchAnimeMetadata(int $malId): array
+            {
+                $this->fetchCount++;
+
+                return [];
+            }
+        };
         $adapter = new MyanimelistMetadataProviderAdapter($provider);
 
         // Non-numeric / zero / empty ids must short-circuit before any network I/O.
@@ -206,14 +236,25 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         $this->assertSame([], $adapter->getDetails('0'));
         $this->assertSame([], $adapter->getDetails(''));
         $this->assertSame([], $adapter->getDetails('  '));
+        $this->assertSame(0, $provider->fetchCount, 'an invalid external id must be refused before any fetch attempt');
     }
 
     public function test_get_images_with_invalid_external_id_returns_empty(): void
     {
-        $provider = $this->makeProviderWithProbe([]);
+        $provider = new class (['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            public int $fetchCount = 0;
+
+            public function fetchAnimeMetadata(int $malId): array
+            {
+                $this->fetchCount++;
+
+                return [];
+            }
+        };
         $adapter = new MyanimelistMetadataProviderAdapter($provider);
 
         $this->assertSame([], $adapter->getImages('not-a-number'));
+        $this->assertSame(0, $provider->fetchCount, 'an invalid external id must be refused before any fetch attempt');
     }
 
     /**
@@ -255,13 +296,21 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         // via reflection — the one and only call onEnable() makes (there is no
         // enable-time network probe: it was removed in 337c355, pinned by
         // MyanimelistMetadataProviderTest::test_on_enable_completes_without_network_io_or_rate_limit_delay).
+        // The probe key below is deliberately the REAL search URL shape: should an
+        // enable-time probe ever return, its request answers from the fixture (and
+        // this test stays green only if registration keeps its no-request promise
+        // — the requestedUrls assert below catches a revived probe, while a
+        // mis-keyed revival now throws from the harness instead of degrading
+        // through registerWithMetadataManager's catch-and-log).
         $provider = $this->makeProviderWithProbe([
-            '/anime?q=test&limit=1&fields=id' => ['data' => [['node' => ['id' => 1]]]],
+            'https://api.myanimelist.net/v2/anime?q=test&limit=10&fields=id,title,alternative_titles'
+                => ['data' => [['node' => ['id' => 1]]]],
         ]);
         $ref = new \ReflectionMethod($provider, 'registerWithMetadataManager');
         $ref->setAccessible(true);
         $ref->invoke($provider, $container);
 
+        $this->assertSame([], $provider->requestedUrls, 'registration must never touch the HTTP transport');
         $this->assertNotNull($manager->registered, 'registerProvider() was not called');
         [$name, $registeredProvider, $types] = $manager->registered;
 
@@ -386,7 +435,7 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
             'https://api.myanimelist.net/v2/anime?q=' => [
                 'data' => [['node' => ['id' => 42, 'title' => 'Trigun', 'alternative_titles' => []]]],
             ],
-            '/v2/anime/42' => null, // fetch fails
+            'https://api.myanimelist.net/v2/anime/42' => null, // details fetch fails
         ]);
 
         $adapter = new MyanimelistMetadataProviderAdapter($provider);
@@ -407,7 +456,7 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
             'https://api.myanimelist.net/v2/anime?q=' => [
                 'data' => [['node' => ['id' => 5, 'title' => 'Minimal Anime', 'alternative_titles' => []]]],
             ],
-            '/v2/anime/5' => [
+            'https://api.myanimelist.net/v2/anime/5' => [
                 'id' => 5,
                 'title' => 'Minimal Anime',
                 'main_picture' => null,
@@ -432,7 +481,7 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
     public function test_get_images_returns_empty_when_no_poster_or_fanart(): void
     {
         $provider = $this->makeProviderWithProbe([
-            '/v2/anime/10' => [
+            'https://api.myanimelist.net/v2/anime/10' => [
                 'id' => 10,
                 'title' => 'No Images Anime',
                 'main_picture' => null,

@@ -281,11 +281,38 @@ final class MyanimelistMetadataProviderTest extends TestCase
     {
         $provider = $this->makeProvider();
 
+        // Zero-request conviction: the transport is replaced with a recording
+        // fake, so a bypassed id guard surfaces as a counted HTTP request
+        // instead of either a live network call or a silently-empty result
+        // (phlix-myanimelist-008).
+        $client = new class () extends \Workerman\Http\Client {
+            public int $requestCount = 0;
+
+            public function __construct()
+            {
+                // Deliberately skip parent::__construct() — real ctor builds ConnectionPool.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->requestCount++;
+                if (isset($options['error'])) {
+                    ($options['error'])(new \RuntimeException('test transport refuses: ' . $url));
+                }
+
+                return null;
+            }
+        };
+        $httpClient = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($provider, $client);
+
         // Invalid external ids short-circuit through the adapter's parseMalId()
         // guard to an empty result — no network call.
         $this->assertSame([], $provider->getDetails('not-a-mal-id'));
         $this->assertSame([], $provider->getDetails('0'));
         $this->assertSame([], $provider->getImages('not-a-mal-id'));
+        $this->assertSame(0, $client->requestCount, 'invalid external ids must never reach the HTTP transport');
     }
 
     /**

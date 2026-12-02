@@ -279,7 +279,8 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * `alternative_titles`/`genres`/`studios`/`pictures` from the list and
      * the failure is silent, not loud — titles lose their English/Japanese/
      * synonym variants (scoring degrades to main-title matching only),
-     * genres and studio come back empty, `fanart_url` becomes null, and the
+     * genres and studio come back empty, the `fanart_url` key disappears
+     * from the detail map (absent, never present-null), and the
      * `adult_rating` gate input disappears. No error is raised anywhere;
      * metadata just quietly degrades. Keep every consumed field listed.
      */
@@ -809,7 +810,9 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      *
      * @param int $malId MAL anime ID.
      *
-     * @return array<string, mixed> Mapped metadata array, or `[]` when not
+     * @return array<string, mixed> Mapped metadata array — resolved keys
+     *     only, absent-never-present-null (see {@see mapToMetadataReturn()})
+     *     — or `[]` when not
      *     found — including always after {@see onDisable()}, which latches
      *     this instance against the orphaned host adapter ({@see $disabled}).
      */
@@ -907,26 +910,30 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param string $filePath Absolute filesystem path of the media item.
      *
      * @return array{
-     *     title: string,
-     *     original_name: string|null,
-     *     overview: string|null,
-     *     year: int|null,
-     *     genres: array<int, string>,
-     *     rating: float|null,
-     *     vote_count: int|null,
-     *     poster_url: string|null,
-     *     fanart_url: string|null,
-     *     episodes: int|null,
-     *     type: string|null,
      *     mal_id: int,
-     *     titles: array<int, string>,
-     *     status: string|null,
-     *     runtime_ticks: int|null,
-     *     studio: string|null,
-     *     adult_rating: string|null
-     * }|array{} Matched anime metadata or empty array when not found —
-     *     including always after {@see onDisable()}, which latches this
-     *     instance against the orphaned host adapter ({@see $disabled}).
+     *     title?: string,
+     *     original_name?: string,
+     *     overview?: string,
+     *     year?: int,
+     *     genres?: array<int, string>,
+     *     rating?: float,
+     *     vote_count?: int,
+     *     poster_url?: string,
+     *     fanart_url?: string,
+     *     episodes?: int,
+     *     type?: string,
+     *     titles?: array<int, string>,
+     *     status?: string,
+     *     runtime_ticks?: int,
+     *     studio?: string,
+     *     adult_rating?: string
+     * }|array{} Matched anime metadata or empty array when not found.
+     *     Unresolved fields are ABSENT, never present-null (shared
+     *     MetadataSourceInterface getDetails() law — see
+     *     {@see mapToMetadataReturn()}); `mal_id` is always present on a
+     *     match. Includes always empty after {@see onDisable()}, which
+     *     latches this instance against the orphaned host adapter
+     *     ({@see $disabled}).
      */
     public function lookup(string $filePath): array
     {
@@ -2062,18 +2069,24 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     // -------------------------------------------------------------------------
 
     /**
-     * Map a parsed MAL anime array to the legacy {@see lookup()} return contract.
+     * Map a parsed MAL anime array to the detail-payload return contract.
      *
-     * The 17-key shape below is THIS plugin's own lookup() contract, not a
-     * host-verified one: the live host drives the adapter triad
-     * ({@see MyanimelistMetadataProviderAdapter}) and stores detail payloads
-     * opaquely, so no server-side code pins these key names.
+     * Shared {@see \Phlix\Plugin\MetadataSourceInterface} getDetails() law:
+     * the returned map carries ONLY resolved keys — "never a partially
+     * `null`-filled map (absent keys signal 'this source has no value')".
+     * Present-null/false-empty entries would make host `array_key_exists`
+     * consumers see data that does not exist (finding phlix-myanimelist-006).
+     *
+     * Key ORDER and the values of resolved keys are unchanged from the former
+     * 17-fixed-key shape: the filter below drops a key exactly when its value
+     * would have been null, '' or [], so every present key is byte-identical.
      *
      * @param array<string, mixed> $anime Parsed from parseAnimeResponse().
      *     Every key read below is set by that boundary (PG-058), so values
      *     are trusted as-is — no post-condition coalescing.
      *
-     * @return array<string, mixed> Mapped metadata array (17 fixed keys).
+     * @return array<string, mixed> Mapped metadata; unresolved fields absent.
+     *     `mal_id` is always present (parseAnimeResponse gates it positive).
      */
     private function mapToMetadataReturn(array $anime): array
     {
@@ -2094,7 +2107,8 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             $synonyms
         ));
 
-        return [
+        /** @var array<string, mixed> $mapped */
+        $mapped = [
             'title'         => $title,
             'original_name' => $jaTitle ?? ($title !== '' ? $title : null),
             'overview'      => $anime['synopsis'],
@@ -2113,6 +2127,13 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             'studio'        => $anime['studio'],
             'adult_rating'  => $anime['adult_rating'],
         ];
+
+        // Absent, never present-null: drop unresolved keys (null), false-empty
+        // strings ('' title/studio) and empty lists ([] genres/titles) alike.
+        return array_filter(
+            $mapped,
+            static fn (mixed $value): bool => $value !== null && $value !== '' && $value !== []
+        );
     }
 
     /**

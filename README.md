@@ -103,14 +103,15 @@ Like the adapter-routed bridge calls, it honors the PG-171 disable latch: after
   simply never match. The details `rating` classification (`g`, `pg-13`,
   `r-17`, `rx`) is still surfaced as `adult_rating` on the metadata map so a
   host that resolves entries by other means can apply its own gate
-- **Details**: `GET /anime/{id}?fields=id,title,main_picture,alternative_titles,start_date,synopsis,mean,num_scoring_users,genres,num_episodes,media_type,status,studios,average_episode_duration,rating,pictures` (`pictures` is what makes `fanart_url` possible — drop it and fanart silently becomes null)
+- **Details**: `GET /anime/{id}?fields=id,title,main_picture,alternative_titles,start_date,synopsis,mean,num_scoring_users,genres,num_episodes,media_type,status,studios,average_episode_duration,rating,pictures` (`pictures` is what makes `fanart_url` possible — drop it and the `fanart_url` key is simply absent, never present-null)
 - **`fields=` is the headline MAL gotcha**: MAL returns nested data
   (`alternative_titles`, `genres`, `studios`, `pictures`, …) only for fields
   that are explicitly listed in the `fields=` parameter, on both the details
   and search endpoints. Trimming a field from the list fails SILENTLY —
-  no error, no warning — the metadata just degrades: blank genres/studio,
-  null fanart, scoring reduced to main-title matching (English/Japanese/
-  synonym alternatives disappear), and `adult_rating` vanishes. Every key
+  no error, no warning — the metadata just degrades: the `genres`/`studio`
+  keys are absent, `fanart_url` is absent, scoring is reduced to
+  main-title matching (English/Japanese/synonym alternatives disappear),
+  and `adult_rating` vanishes. Every key
   the parsers read is requested; if you edit `DETAIL_FIELDS` or the search
   `fields=`, keep the consumed set complete.
 - **Rate limiting**: ~1 request/second per resident worker (the limiter is
@@ -126,6 +127,12 @@ See the [MAL API v2 reference](https://myanimelist.net/apiconfig/references/api/
 
 ## Data Returned
 
+The detail map carries **only resolved keys** — a field this source cannot
+resolve is **absent, never present-null** (the shared
+`MetadataSourceInterface::getDetails()` contract: absent keys signal "this
+source has no value", so host `array_key_exists` consumers never see false
+data). `mal_id` is always present on a match. A fully-resolved entry:
+
 ```php
 [
     'title'         => 'Cowboy Bebop',          // Primary title
@@ -136,7 +143,7 @@ See the [MAL API v2 reference](https://myanimelist.net/apiconfig/references/api/
     'rating'        => 8.75,                     // MAL mean score (0-10)
     'vote_count'    => 900000,                   // Number of scoring users
     'poster_url'    => 'https://cdn.myanimelist.net/images/anime/4/19644l.jpg',
-    'fanart_url'    => 'https://cdn.myanimelist.net/images/anime/1904/120844.jpg', // first `pictures` entry (large preferred, medium fallback); null when the anime has none
+    'fanart_url'    => 'https://cdn.myanimelist.net/images/anime/1904/120844.jpg', // first `pictures` entry (large preferred, medium fallback); key absent when the anime has none
     'episodes'      => 26,                        // Episode count
     'type'          => 'tv',                      // tv / movie / ova / special / ona / music
     'mal_id'        => 1,                         // MyAnimeList anime ID
@@ -144,7 +151,7 @@ See the [MAL API v2 reference](https://myanimelist.net/apiconfig/references/api/
     'status'        => 'Finished',               // Finished / Currently Airing / Upcoming
     'runtime_ticks' => 14400000000,              // Avg episode length in ticks (1s = 10,000,000)
     'studio'        => 'Sunrise',                // First studio name
-    'adult_rating'  => 'pg-13',                  // MAL classification: g / pg-13 / r-17 / rx — host-side gating input; null if `rating` was trimmed from `fields=`
+    'adult_rating'  => 'pg-13',                  // MAL classification: g / pg-13 / r-17 / rx — host-side gating input; key absent if `rating` was trimmed from `fields=`
 ]
 ```
 

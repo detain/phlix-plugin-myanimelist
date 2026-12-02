@@ -1217,9 +1217,12 @@ final class MyanimelistMetadataProviderTest extends TestCase
         /** @var array<string, mixed> $result */
         $result = $this->invokePrivate($this->makeProvider(), 'mapToMetadataReturn', [$parsed]);
 
-        // All 17 keys present and in order (M-MYANIMELIST-08: rotated from the
-        // 16-key pin — 'adult_rating' appended after 'studio', surfaced from
-        // the details `rating` classification the fixture carries as 'r').
+        // Resolved keys only, in the fixed order (S-myanimelist-06: the map
+        // carries ONLY resolved values — this fixture has no `pictures`, so
+        // 'fanart_url' is ABSENT, never present-null; history: the former
+        // 16-key pin was rotated by M-MYANIMELIST-08 to append
+        // 'adult_rating' after 'studio', surfaced from the details `rating`
+        // classification the fixture carries as 'r').
         $this->assertSame([
             'title',
             'original_name',
@@ -1229,7 +1232,6 @@ final class MyanimelistMetadataProviderTest extends TestCase
             'rating',
             'vote_count',
             'poster_url',
-            'fanart_url',
             'episodes',
             'type',
             'mal_id',
@@ -1239,6 +1241,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
             'studio',
             'adult_rating',
         ], array_keys($result));
+        $this->assertArrayNotHasKey('fanart_url', $result);
 
         $this->assertSame('Cowboy Bebop', $result['title']);
         $this->assertSame('カウボーイビバップ', $result['original_name']);
@@ -1248,7 +1251,6 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->assertSame(8.75, $result['rating']);
         $this->assertSame(900000, $result['vote_count']);
         $this->assertSame('https://cdn.myanimelist.net/images/anime/4/19644l.jpg', $result['poster_url']);
-        $this->assertNull($result['fanart_url']);
         $this->assertSame(26, $result['episodes']);
         $this->assertSame('tv', $result['type']);
         $this->assertSame(1, $result['mal_id']);
@@ -1289,11 +1291,17 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         $this->assertSame('Akira', $result['original_name']);
         $this->assertSame('movie', $result['type']);
-        $this->assertNull($result['runtime_ticks']);
+        $this->assertArrayNotHasKey('runtime_ticks', $result);
         $this->assertSame(1, $result['episodes']);
+        // S-myanimelist-06: unresolved fields are ABSENT, never present-null.
+        $this->assertArrayNotHasKey('overview', $result);
+        $this->assertArrayNotHasKey('genres', $result);
+        $this->assertArrayNotHasKey('studio', $result);
+        $this->assertArrayNotHasKey('adult_rating', $result);
+        $this->assertSame([], array_filter($result, static fn (mixed $v): bool => $v === null));
     }
 
-    public function test_map_nulls_zero_episode_count(): void
+    public function test_map_omits_zero_episode_count(): void
     {
         $parsed = [
             'id'             => 3,
@@ -1319,8 +1327,50 @@ final class MyanimelistMetadataProviderTest extends TestCase
         /** @var array<string, mixed> $result */
         $result = $this->invokePrivate($this->makeProvider(), 'mapToMetadataReturn', [$parsed]);
 
-        $this->assertNull($result['episodes']);
+        $this->assertArrayNotHasKey('episodes', $result);
         $this->assertSame('Currently Airing', $result['status']);
+        // S-myanimelist-06: zero is MAL's "unknown", so the key is dropped,
+        // not carried out as a present-null.
+        $this->assertSame([], array_filter($result, static fn (mixed $v): bool => $v === null || $v === [] || $v === ''));
+    }
+
+    /**
+     * S-myanimelist-06 acceptance: a minimal source payload must yield a map
+     * of ONLY the keys it resolves — every unresolved field absent, and no
+     * present-null/''/[] entry anywhere (shared getDetails() law).
+     */
+    public function test_map_of_minimal_payload_carries_only_resolved_keys(): void
+    {
+        $json = '{"id":42,"title":"Only Title"}';
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($json, true);
+
+        /** @var array<string, mixed> $parsed */
+        $parsed = $this->invokePrivate($this->makeProvider(), 'parseAnimeResponse', [$decoded]);
+        /** @var array<string, mixed> $result */
+        $result = $this->invokePrivate($this->makeProvider(), 'mapToMetadataReturn', [$parsed]);
+
+        $this->assertSame(['title', 'original_name', 'mal_id', 'titles'], array_keys($result));
+        $this->assertSame('Only Title', $result['title']);
+        $this->assertSame('Only Title', $result['original_name']);
+        $this->assertSame(42, $result['mal_id']);
+        $this->assertSame(['Only Title'], $result['titles']);
+
+        foreach (
+            [
+                'overview', 'year', 'genres', 'rating', 'vote_count', 'poster_url',
+                'fanart_url', 'episodes', 'type', 'status', 'runtime_ticks', 'studio',
+                'adult_rating',
+            ] as $key
+        ) {
+            $this->assertArrayNotHasKey($key, $result);
+        }
+
+        // Two-sided law guard: no false-empty value survives, whatever the key.
+        $this->assertSame([], array_filter(
+            $result,
+            static fn (mixed $v): bool => $v === null || $v === '' || $v === []
+        ));
     }
 
     // -------------------------------------------------------------------------
@@ -1423,10 +1473,11 @@ final class MyanimelistMetadataProviderTest extends TestCase
      * numeric string beyond the int range saturates to PHP_INT_MAX through
      * parseAnimeResponse()'s is_numeric cast (measured PHP 8.3 x86-64
      * behavior), and the full parse → mapToMetadataReturn chain must then
-     * produce a null runtime_ticks — never the float overflow escaping the
-     * strict int return type as a TypeError.
+     * OMIT runtime_ticks entirely (S-myanimelist-06: absent, never
+     * present-null) — never the float overflow escaping the strict int
+     * return type as a TypeError.
      */
-    public function test_saturating_episode_duration_maps_to_null_runtime(): void
+    public function test_saturating_episode_duration_omits_runtime(): void
     {
         $json = '{"id":3,"title":"Huge Runtime","average_episode_duration":"10000000000000000000"}';
         /** @var array<string, mixed> $decoded */
@@ -1439,7 +1490,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         /** @var array<string, mixed> $result */
         $result = $this->invokePrivate($this->makeProvider(), 'mapToMetadataReturn', [$parsed]);
 
-        $this->assertNull($result['runtime_ticks']);
+        $this->assertArrayNotHasKey('runtime_ticks', $result);
     }
 
     /**

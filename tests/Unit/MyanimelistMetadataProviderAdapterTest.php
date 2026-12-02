@@ -616,6 +616,55 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         $this->assertNotSame([], $result);
         $this->assertSame('Detailed Anime', $result['title']);
         $this->assertSame(8.5, $result['rating']);
+        // S-myanimelist-06: this fixture carries no `pictures` (fanart) and
+        // no details `rating` classification (adult_rating) — those keys must
+        // be ABSENT in the map the host receives, never present-null.
+        $this->assertArrayNotHasKey('fanart_url', $result);
+        $this->assertArrayNotHasKey('adult_rating', $result);
+        $this->assertSame([], array_filter(
+            $result,
+            static fn (mixed $v): bool => $v === null || $v === '' || $v === []
+        ));
+    }
+
+    /**
+     * S-myanimelist-06 acceptance at the host-facing seam: a single-field
+     * MAL payload must yield a detail map carrying ONLY the keys this source
+     * resolves — every unresolved field absent, no present-null/''/[] entry
+     * anywhere (shared MetadataSourceInterface::getDetails() law).
+     */
+    public function test_get_details_map_carries_only_resolved_keys(): void
+    {
+        $provider = $this->makeProviderWithProbe([
+            'https://api.myanimelist.net/v2/anime/123' => [
+                'id' => 123,
+                'title' => 'Only Title',
+            ],
+        ]);
+
+        $adapter = new MyanimelistMetadataProviderAdapter($provider);
+        $result = $adapter->getDetails('123');
+
+        $this->assertSame(['title', 'original_name', 'mal_id', 'titles'], array_keys($result));
+        $this->assertSame('Only Title', $result['title']);
+        $this->assertSame('Only Title', $result['original_name']);
+        $this->assertSame(123, $result['mal_id']);
+        $this->assertSame(['Only Title'], $result['titles']);
+
+        foreach (
+            [
+                'overview', 'year', 'genres', 'rating', 'vote_count', 'poster_url',
+                'fanart_url', 'episodes', 'type', 'status', 'runtime_ticks', 'studio',
+                'adult_rating',
+            ] as $key
+        ) {
+            $this->assertArrayNotHasKey($key, $result);
+        }
+
+        $this->assertSame([], array_filter(
+            $result,
+            static fn (mixed $v): bool => $v === null || $v === '' || $v === []
+        ));
     }
 
     // -------------------------------------------------------------------------

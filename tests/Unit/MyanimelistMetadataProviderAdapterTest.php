@@ -257,6 +257,48 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         $this->assertSame(0, $provider->fetchCount, 'an invalid external id must be refused before any fetch attempt');
     }
 
+    public function test_get_details_rejects_oversized_id_run_without_any_request(): void
+    {
+        // phlix-myanimelist-017: a 30-digit run cast to PHP_INT_MAX, passed
+        // the old positive gate, and burned a rate-limited fetch of
+        // /anime/9223372036854775807. The empty probe turns ANY addressed
+        // request into a loud throw, and requestedUrls proves the transport
+        // was never addressed at all — the guard fails closed first.
+        $provider = $this->makeProviderWithProbe([]);
+        $adapter = new MyanimelistMetadataProviderAdapter($provider);
+
+        $this->assertSame([], $adapter->getDetails(str_repeat('9', 30)));
+        $this->assertSame(
+            [],
+            $provider->requestedUrls,
+            'an over-width external id must fail closed before the URL builder'
+        );
+    }
+
+    public function test_get_details_fetches_eight_digit_boundary_id(): void
+    {
+        // Boundary pair for the width cap (phlix-myanimelist-017): ordinary
+        // eight-digit ids — the realistic MAL range — keep working untouched,
+        // with exactly one request addressed to the right URL.
+        $provider = $this->makeProviderWithProbe([
+            'https://api.myanimelist.net/v2/anime/12345678' => [
+                'id' => 12345678,
+                'title' => 'Boundary Anime',
+                'main_picture' => ['large' => 'https://example.com/poster.jpg'],
+                'alternative_titles' => [],
+                'synopsis' => 'Eight digits, no problem.',
+            ],
+        ]);
+        $adapter = new MyanimelistMetadataProviderAdapter($provider);
+
+        $result = $adapter->getDetails('12345678');
+
+        $this->assertNotSame([], $result);
+        $this->assertSame('Boundary Anime', $result['title']);
+        $this->assertCount(1, $provider->requestedUrls);
+        $this->assertStringStartsWith('https://api.myanimelist.net/v2/anime/12345678', $provider->requestedUrls[0]);
+    }
+
     /**
      * The core Q1 assertion: enabling the plugin must register an adapter that
      * implements the host contract with the host MetadataManager (resolved from
@@ -421,6 +463,10 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
             'mixed alphanumeric returns null' => ['123abc', null],
             'float string returns null' => ['1.5', null],
             'id with leading zeros' => ['007', 7],
+            'nine digit max width passes' => ['999999999', 999999999],
+            'ten digit run over width cap' => ['1000000000', null],
+            'thirty digit saturation run over cap' => [str_repeat('9', 30), null],
+            'exponent notation returns null' => ['1e3', null],
         ];
     }
 

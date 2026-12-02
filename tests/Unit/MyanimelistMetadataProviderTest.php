@@ -175,6 +175,15 @@ final class MyanimelistMetadataProviderTest extends TestCase
             'string junk id' => [['id' => 'abc', 'title' => 'X']],
             'zero id'        => [['id' => 0, 'title' => 'X']],
             'negative id'    => [['id' => -5, 'title' => 'X']],
+            // phlix-myanimelist-018: the old is_numeric gate laundered these
+            // into 1/1000; phlix-myanimelist-017: the width cap refuses a
+            // saturating digit run instead of fetching PHP_INT_MAX.
+            'decimal string id'      => [['id' => '1.5', 'title' => 'X']],
+            'exponent string id'     => [['id' => '1e3', 'title' => 'X']],
+            'float id'               => [['id' => 1.5, 'title' => 'X']],
+            'integral-valued float'  => [['id' => 21.0, 'title' => 'X']],
+            'thirty digit run'       => [['id' => str_repeat('9', 30), 'title' => 'X']],
+            'ten digit int over cap' => [['id' => 1000000000, 'title' => 'X']],
         ];
     }
 
@@ -189,6 +198,66 @@ final class MyanimelistMetadataProviderTest extends TestCase
     public function test_parse_anime_response_returns_null_for_unusable_id(array $raw): void
     {
         $this->assertNull($this->invokePrivate($this->makeProvider(), 'parseAnimeResponse', [$raw]));
+    }
+
+    /**
+     * Boundary pair (phlix-myanimelist-017/-018): a realistic eight-digit id
+     * survives the canonical gate untouched as an int, arriving either as a
+     * JSON int or as the decimal string the adapter hands around — never
+     * laundered, never capped away.
+     */
+    public function test_parse_anime_response_keeps_eight_digit_id_int_and_string(): void
+    {
+        $provider = $this->makeProvider();
+
+        $fromInt = $this->invokePrivate($provider, 'parseAnimeResponse', [['id' => 12345678, 'title' => 'Eight Digits']]);
+        $this->assertIsArray($fromInt);
+        $this->assertSame(12345678, $fromInt['id']);
+
+        $fromString = $this->invokePrivate($provider, 'parseAnimeResponse', [['id' => '12345678', 'title' => 'Eight Digits']]);
+        $this->assertIsArray($fromString);
+        $this->assertSame(12345678, $fromString['id']);
+    }
+
+    /**
+     * @return array<string, array{mixed, int|null}>
+     */
+    public static function canonicalMalIdProvider(): array
+    {
+        return [
+            'int one'                => [1, 1],
+            'int eight digits'       => [12345678, 12345678],
+            'int at cap'             => [MyanimelistMetadataProvider::MAX_MAL_ID_VALUE, 999999999],
+            'int over cap'           => [1000000000, null],
+            'int zero'               => [0, null],
+            'int negative'           => [-5, null],
+            'digit string'           => ['42', 42],
+            'padded digit string'    => ['007', 7],
+            'string at cap'          => ['999999999', 999999999],
+            'ten digit string'       => ['1000000000', null],
+            'thirty digit string'    => [str_repeat('9', 30), null],
+            'decimal string'         => ['1.5', null],
+            'exponent string'        => ['1e3', null],
+            'signed string'          => ['+21', null],
+            'space padded string'    => [' 12 ', null],
+            'zero string'            => ['0', null],
+            'float'                  => [21.0, null],
+            'bool'                   => [true, null],
+            'null'                   => [null, null],
+        ];
+    }
+
+    /**
+     * The canonical id domain as a unit: one interval 1..MAX_MAL_ID_VALUE,
+     * ints and plain decimal strings admitted, every laundering shape
+     * (floats, exponents, padding, over-width runs) refused.
+     *
+     * @param mixed $value
+     */
+    #[DataProvider('canonicalMalIdProvider')]
+    public function test_canonical_mal_id(mixed $value, ?int $expected): void
+    {
+        $this->assertSame($expected, MyanimelistMetadataProvider::canonicalMalId($value));
     }
 
     // -------------------------------------------------------------------------

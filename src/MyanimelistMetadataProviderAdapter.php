@@ -47,7 +47,10 @@ use Phlix\Media\Metadata\MetadataProviderInterface;
  * The "external id" handed back from `search()` and consumed by
  * `getDetails()`/`getImages()` is the MAL anime ID rendered as a decimal
  * string (e.g. `"1"`). `getDetails()` parses it back to an int and fetches the
- * full anime record via the wrapped provider.
+ * full anime record via the wrapped provider. Parsing goes through the
+ * provider's canonical id domain (`MyanimelistMetadataProvider::canonicalMalId`):
+ * non-digits, zero, and digit runs wider than `MAX_MAL_ID_DIGITS` all fail
+ * closed to an empty result without ever reaching the HTTP transport.
  *
  * @package Phlix\Myanimelist
  * @since 0.2.0
@@ -206,15 +209,16 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
 
     /**
      * Parse a decimal MAL anime ID string into a positive int, or null when invalid.
+     *
+     * Delegates to the provider's canonical id domain — the single numeric
+     * source of truth (phlix-myanimelist-017/-018). Beyond the digit-only
+     * rules this caps the width at MAX_MAL_ID_DIGITS, so a 30-digit run that
+     * would saturate the int cast fails closed here, before the URL builder
+     * can spend a rate-limited request on `/anime/9223372036854775807`.
      */
     private static function parseMalId(string $externalId): ?int
     {
-        $trimmed = trim($externalId);
-        if ($trimmed === '' || !ctype_digit($trimmed)) {
-            return null;
-        }
-        $malId = (int) $trimmed;
-        return $malId > 0 ? $malId : null;
+        return MyanimelistMetadataProvider::canonicalMalId(trim($externalId));
     }
 
     /**

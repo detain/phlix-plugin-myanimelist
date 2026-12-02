@@ -154,6 +154,29 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private const MIN_MATCH_SCORE = 580;
 
     /**
+     * Largest digit-count a MAL anime ID may have and still be canonical.
+     *
+     * Real MAL ids are 1-based naturals that sit in the low hundreds of
+     * millions; nine digits caps the domain at 999,999,999 with enormous
+     * headroom while making absurd payloads refuseable. Without a cap, an
+     * arbitrarily long digit run passes any `ctype_digit` + positive check
+     * and its `(int)` cast saturates at PHP_INT_MAX — phlix-myanimelist-017
+     * watched a 30-digit host-supplied id burn a rate-limited fetch of
+     * `/anime/9223372036854775807` exactly that way.
+     *
+     * @see self::canonicalMalId()
+     */
+    public const MAX_MAL_ID_DIGITS = 9;
+
+    /**
+     * Numeric ceiling implied by {@see MAX_MAL_ID_DIGITS}: 999,999,999.
+     *
+     * Bounds int-typed ids too, so the canonical domain is one interval
+     * regardless of whether the candidate arrives as int or decimal string.
+     */
+    public const MAX_MAL_ID_VALUE = (10 ** self::MAX_MAL_ID_DIGITS) - 1;
+
+    /**
      * HTTP timeout budget in seconds — declared in three places, enforced in
      * two (advertised-vs-real posture, same discipline as the inert
      * per-request `verify_ssl` note in {@see requestAndWait()}).
@@ -1723,6 +1746,43 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
 
     /**
+     * Canonicalise a candidate MAL anime ID to a positive int, or null.
+     *
+     * The single numeric source of truth for "is this a usable MAL id",
+     * shared by {@see parseAnimeResponse()}'s response gate and the
+     * host-facing adapter's external-id parse. The old `is_numeric` gate
+     * laundered `'1.5'` into 1 and `'1e3'` into 1000, rebinding a fetched
+     * record to the wrong rows (phlix-myanimelist-018); the old `ctype_digit`
+     * gate had no width cap, so a 30-digit run cast to a PHP_INT_MAX
+     * saturation and was fetched anyway (phlix-myanimelist-017).
+     *
+     * Accepted: an int in `1..MAX_MAL_ID_VALUE`, or a plain decimal string of
+     * at most {@see MAX_MAL_ID_DIGITS} digits whose value is positive —
+     * `'007'` is 7, because leading zeros are host-side padding, not a lie
+     * about magnitude. Rejected: floats and exponent notation (`21.0`
+     * included — a MAL id that arrives as a float arrived corrupt), signed
+     * or whitespace-padded numeric strings, zero, negatives, and anything
+     * wider than the cap.
+     *
+     * @param mixed $value Candidate id from a wire payload or host input.
+     *
+     * @return int|null Canonical id, or null when the value is not usable.
+     */
+    public static function canonicalMalId(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            return ($value > 0 && $value <= self::MAX_MAL_ID_VALUE) ? $value : null;
+        }
+
+        if (!is_string($value) || strlen($value) > self::MAX_MAL_ID_DIGITS || !ctype_digit($value)) {
+            return null;
+        }
+
+        $malId = (int) $value;
+        return $malId > 0 ? $malId : null;
+    }
+
+    /**
      * Parse a MAL anime-details response into a flat structured array.
      *
      * Pulls each field out of the raw JSON with null-safe fallbacks so
@@ -1735,12 +1795,13 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     private function parseAnimeResponse(array $raw): ?array
     {
-        // The docblock contract, now enforced: no usable ID -> null. MAL ids
-        // are 1-based naturals, so "usable" means numeric and positive; a
-        // non-numeric, zero or negative id is not laundered into 0 but makes
-        // the whole record unaddressable (it can never be fetched or cited).
-        $rawId = $raw['id'] ?? null;
-        if (!is_numeric($rawId) || (int) $rawId <= 0) {
+        // The docblock contract, enforced through the canonical id domain:
+        // no usable ID -> null. MAL ids are 1-based naturals bounded by
+        // MAX_MAL_ID_DIGITS, so '1.5' and '1e3' are refused outright rather
+        // than laundered into 1/1000, and an oversized digit run cannot
+        // sneak past as a saturating cast (phlix-myanimelist-017/-018).
+        $malId = self::canonicalMalId($raw['id'] ?? null);
+        if ($malId === null) {
             return null;
         }
 
@@ -1810,8 +1871,8 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         $title = isset($raw['title']) && is_string($raw['title']) ? $raw['title'] : '';
 
         return [
-            // Guaranteed usable by the gate at the top of this method.
-            'id'             => (int) $rawId,
+            // Canonicalised by the gate at the top of this method.
+            'id'             => $malId,
             'title'          => $title,
             'en_title'       => $enTitle,
             'ja_title'       => $jaTitle,

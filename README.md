@@ -13,7 +13,7 @@ using the official **MAL API v2** (`https://api.myanimelist.net/v2`):
 1. **Search** (`GET /anime?q=...`) — resolve a title to a MAL anime ID (best match)
 2. **Details** (`GET /anime/{id}?fields=...`) — fetch titles, synopsis, episodes, rating, studio
 
-Every request carries an `X-MAL-CLIENT-ID` header with your MAL Client ID.
+Every request carries an `X-MAL-CLIENT-ID` header with your MyAnimeList Client ID.
 
 ## Features
 
@@ -23,22 +23,36 @@ Every request carries an `X-MAL-CLIENT-ID` header with your MAL Client ID.
 - **Synopsis** — long-form description text
 - **No SDK** — plain HTTP/JSON against the MAL REST API via the vendored
   [`workerman/http-client`](https://github.com/walkor/http-client) async client
-  (`Workerman\Http\Client` over pooled HTTPS), not PHP stream wrappers. Runtime
-  requires: `workerman/http-client`, `workerman/workerman` (the async client's
-  timer — `Workerman\Timer::sleep()` is used directly for rate-limit pauses),
-  `detain/phlix-shared`, `psr/container`,
-  `psr/log` — see `composer.json` (which is why Install step 4 runs `composer install`).
-  The async HTTP wait and the rate-limit pauses additionally rely on the
-  **Swoole coroutine runtime hooks** (`ext-swoole`, suggested in
-  `composer.json`) being active in the resident worker; unhooked, both are
-  real blocking calls — see *Coroutine regime gate* under Limitations.
+  (`Workerman\Http\Client` over pooled HTTPS), not PHP stream wrappers.
+
+## Runtime requires
+
+The full require set, verbatim from `composer.json` — a host missing any of it
+fails at install or at first request, not silently:
+
+- `php` `>=8.3`
+- `detain/phlix-shared` `^0.59.0`
+- `ext-mbstring` — scoring and title normalization (`mb_strtolower`,
+  `mb_strlen`) fatal without it
+- `ext-openssl` — the MAL API is HTTPS-only through the pooled client
+- `psr/container` `^1.1 || ^2.0`
+- `psr/log` `^1.0 || ^2.0 || ^3.0`
+- `workerman/http-client` `^3.1`
+- `workerman/workerman` `^5.1.11` — the async client's timer:
+  `Workerman\Timer::sleep()` is used directly for rate-limit pauses
+
+This is why Install step 4 runs `composer install`. The async HTTP wait and the
+rate-limit pauses additionally rely on the **Swoole coroutine runtime hooks**
+(`ext-swoole`, suggested in `composer.json`) being active in the resident
+worker; unhooked, both are real blocking calls — see *Coroutine regime gate*
+under MAL API Notes.
 
 ## Install
 
 The plugin is unsigned by design. Install via the Phlix admin UI:
 
 1. Log in to your Phlix server as an admin user (`users.is_admin = 1`).
-2. Browse to `/admin/plugins`.
+2. Browse to `/app/admin/plugins`.
 3. Paste this URL into the **Install from URL** form:
 
    ```
@@ -49,7 +63,7 @@ The plugin is unsigned by design. Install via the Phlix admin UI:
 5. Configure your MyAnimeList Client ID in the plugin settings form.
 6. Enable the plugin.
 
-### Getting a MAL Client ID
+### Getting a MyAnimeList Client ID
 
 1. Sign in at [myanimelist.net](https://myanimelist.net/).
 2. Go to [API → Create ID](https://myanimelist.net/apiconfig).
@@ -60,21 +74,17 @@ The plugin is unsigned by design. Install via the Phlix admin UI:
 
 ## Configuration
 
-Configure these in the Phlix admin **Plugins → Configure** dialog.
+Configure these in the Phlix admin **Plugins → Configure** dialog; the
+credential walkthrough is *Getting a MyAnimeList Client ID* under Install.
 
-| Setting | Type | Required | Default | Description |
-|---------|------|----------|---------|-------------|
-| `client_id` | string (secret) | **Yes** | — | Your MyAnimeList API Client ID, sent as the `X-MAL-CLIENT-ID` header. |
-| `use_ssl_verification` | boolean | No | `true` | Verify TLS certificates when calling the MAL API. |
+| Setting | Type | Required | Default | Tier | Description |
+|---------|------|----------|---------|------|-------------|
+| `client_id` | string (secret) | **Yes** | — | `standard` | Your MyAnimeList Client ID, sent as the `X-MAL-CLIENT-ID` header. |
+| `use_ssl_verification` | boolean | No | `true` | `advanced` | Verify TLS certificates when calling the MAL API. |
 
 The plugin validates `client_id` when it is constructed: enabling it with a
 blank or missing Client ID throws immediately at that boundary instead of
 storing the credential and failing later on every request.
-
-### Where to get your Client ID
-
-Create an API application at [myanimelist.net/apiconfig](https://myanimelist.net/apiconfig)
-(App Type "web" or "other"), then copy its **Client ID** into `client_id`.
 
 ## How It Works
 
@@ -99,7 +109,7 @@ Like the adapter-routed bridge calls, it honors the PG-171 disable latch: after
 
 - **Protocol**: REST/JSON over HTTPS to `https://api.myanimelist.net/v2`
 - **Auth**: every request sends `X-MAL-CLIENT-ID: <client_id>`
-- **Redirects**: refused outright (`allow_redirects => ['max' => 0]`) — the credential header is never
+- **Redirects**: refused outright (`'allow_redirects' => ['max' => 0]`) — the credential header is never
   re-issued to a redirect target; a 3xx is treated as a failed lookup
 - **Search**: `GET /anime?q=<query>&limit=10&fields=id,title,alternative_titles` → `{ "data": [ { "node": { "id", "title", ... } } ] }`
 - **NSFW default-deny**: requests never send `nsfw`/`nsfw_all`, so MAL omits
@@ -150,23 +160,23 @@ data). `mal_id` is always present on a match. A fully-resolved entry:
 
 ```php
 [
-    'title'         => 'Cowboy Bebop',          // Primary title
-    'original_name' => 'カウボーイビバップ',       // Japanese title (falls back to title)
-    'overview'      => 'In the year 2071...',   // Synopsis
-    'year'          => 1998,                     // First-aired year
-    'genres'        => ['Action', 'Sci-Fi'],     // Genre names
-    'rating'        => 8.75,                     // MAL mean score (0-10)
-    'vote_count'    => 900000,                   // Number of scoring users
+    'title'         => 'Cowboy Bebop',         // Primary title
+    'original_name' => 'カウボーイビバップ',   // Japanese title (falls back to title)
+    'overview'      => 'In the year 2071...',  // Synopsis
+    'year'          => 1998,                   // First-aired year
+    'genres'        => ['Action', 'Sci-Fi'],   // Genre names
+    'rating'        => 8.75,                   // MAL mean score (0-10)
+    'vote_count'    => 900000,                 // Number of scoring users
     'poster_url'    => 'https://cdn.myanimelist.net/images/anime/4/19644l.jpg',
     'fanart_url'    => 'https://cdn.myanimelist.net/images/anime/1904/120844.jpg', // first `pictures` entry (large preferred, medium fallback); key absent when the anime has none
-    'episodes'      => 26,                        // Episode count
-    'type'          => 'tv',                      // tv / movie / ova / special / ona / music
-    'mal_id'        => 1,                         // MyAnimeList anime ID
+    'episodes'      => 26,                     // Episode count
+    'type'          => 'tv',                   // tv / movie / ova / special / ona / music
+    'mal_id'        => 1,                      // MyAnimeList anime ID
     'titles'        => ['Cowboy Bebop', 'カウボーイビバップ', 'Cowboy Bebop (1998)'],
-    'status'        => 'Finished',               // Finished / Currently Airing / Upcoming
-    'runtime_ticks' => 14400000000,              // Avg episode length in ticks (1s = 10,000,000)
-    'studio'        => 'Sunrise',                // First studio name
-    'adult_rating'  => 'pg-13',                  // MAL classification: g / pg-13 / r-17 / rx — host-side gating input; key absent if `rating` was trimmed from `fields=`
+    'status'        => 'Finished',             // Finished / Currently Airing / Upcoming
+    'runtime_ticks' => 14400000000,            // Avg episode length in ticks (1s = 10,000,000)
+    'studio'        => 'Sunrise',              // First studio name
+    'adult_rating'  => 'pg-13',                // MAL classification: g / pg-13 / r-17 / rx — host-side gating input; key absent if `rating` was trimmed from `fields=`
 ]
 ```
 
@@ -177,7 +187,7 @@ A no-match returns `[]`.
 This plugin is based on [`phlix-plugin-example`](https://github.com/detain/phlix-plugin-example). To create your own metadata provider:
 
 1. Fork or copy this repository.
-2. Edit `plugin.json` — pick a new `name` (must start with `phlix-plugin-`) and change `entry` to your FQCN. Set `version` to your own starting version (a new fork begins its own version line, e.g. `0.1.0`). This repository is already at `0.3.0`.
+2. Edit `plugin.json` — pick a new `name` (must start with `phlix-plugin-`) and change `entry` to your FQCN. Set `version` to your own starting version (a new fork begins its own version line, e.g. `0.1.0`).
 3. Edit `composer.json` — rename the package, update PSR-4 autoload prefix.
 4. Replace `src/MyanimelistMetadataProvider.php` with your own implementation — and handle `src/MyanimelistMetadataProviderAdapter.php` too: its `use` statements and type-hints pin the provider FQCN, so it must be replaced or renamed along with the provider it wraps.
 5. Run tests: `composer install && vendor/bin/phpunit`.

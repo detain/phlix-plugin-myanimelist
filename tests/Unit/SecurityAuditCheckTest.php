@@ -31,7 +31,7 @@ use PHPUnit\Framework\TestCase;
  *
  * ## What is asserted, and why each half exists
  *
- *  1. **The dev half is really audited.** {@see testAnAdvisoryAgainstADevelopmentDependencyBlocks()}
+ *  1. **The dev half is really audited.** {@see test_an_advisory_against_a_development_dependency_blocks()}
  *     is the direct regression test: a `require-dev` advisory must exit 1 and be
  *     labelled `[require-dev]` so the reader can still see the scope.
  *  2. **`--no-dev` cannot appear.** The audit flags are a declared constant,
@@ -62,6 +62,12 @@ use PHPUnit\Framework\TestCase;
  *     and the literal `'audit'` must occur nowhere else in the script — an
  *     inline argv would leave the constant, and every assertion reading it,
  *     intact while auditing a different command (C2-review hole H2).
+ *  9. **The coverage upload cannot be softened or leak the token.** The Codacy
+ *     step is the only place the API token is ever sent, so its full `if:`
+ *     predicate — the fail-closed enable switch and the MAL-01 same-repo
+ *     clause that keeps fork PRs from receiving the token — is pinned by
+ *     equality after whitespace-flattening, and no `continue-on-error` may
+ *     appear anywhere in the phpunit job (finding phlix-myanimelist-010).
  *
  * ## 2026-10-07 hardening port (owner-ratified, S440 census closure)
  *
@@ -71,13 +77,35 @@ use PHPUnit\Framework\TestCase;
  * (hole H1) — and nothing pinned the composer spawn site to the AUDIT_ARGUMENTS
  * constant, so an inline argv could audit a different command while every
  * flag assertion reading the constant stayed green (hole H2). Items 7 and 8,
- * {@see testTheAuditRunLineIsTheBareGateInvocation()} and
- * {@see testTheComposerAuditSpawnBuildsItsArgvFromTheConstant()}, are ported
+ * {@see test_the_audit_run_line_is_the_bare_gate_invocation()} and
+ * {@see test_the_composer_audit_spawn_builds_its_argv_from_the_constant()}, are ported
  * byte-identical from the hardened template, together with the lane-token and
  * committed-lock markers for parity. This repository's gate script is
  * token-identical to the reference family and its audit-job workflow slice is
  * md5-identical, so no assertion needed bending to fit — verified by execution
  * before commit.
+ *
+ * ## 2026-12-02 upload-gate pin and snake_case rename (S-myanimelist-09)
+ *
+ * Two closes from the 2026-11 review plan, plus one behaviour-neutral rename.
+ * Finding phlix-myanimelist-010: this suite sliced the workflow from
+ * `composer-audit:` to end-of-file only, so the phpunit job's Codacy upload
+ * step — the only place the API token is ever sent — was pinned by nothing:
+ * deleting the same-repo clause from its `if:` re-opened the token exposure
+ * with a fully green CI. Item 9,
+ * {@see test_the_codacy_upload_step_carries_the_committed_if_predicate()} and
+ * {@see test_the_phpunit_job_is_never_neutered_with_continue_on_error()}, pin
+ * the enable-switch + MAL-01 predicate by equality and forbid any
+ * `continue-on-error` across the whole phpunit job.
+ * Finding phlix-myanimelist-031: the 30 `test[A-Z]` methods were renamed to
+ * the `test_snake_case` form this repository's own testing rule mandates — a
+ * mechanical rename moving zero assertions in this file; the guard window runs
+ * 32 tests / 146 assertions at this commit (the previous 30 plus the two new
+ * pins).
+ * Finding phlix-myanimelist-036: `.claude/rules/testing.md` claimed the
+ * coverage upload runs unconditionally on both matrix legs; it now mirrors the
+ * README and the workflow — gated on `CODACY_COVERAGE_ENABLED` (fail-closed,
+ * currently disarmed) and confined to pushes and same-repo pull requests.
  *
  * @internal
  */
@@ -89,14 +117,14 @@ final class SecurityAuditCheckTest extends TestCase
 
     private const REAL_LOCK = __DIR__ . '/../../composer.lock';
 
-    /** S440 parity-port lane marker — a real code string, self-asserted by {@see testThisIsTheS440GateSuite()}, so it survives tokenisation and stays greppable. */
+    /** S440 parity-port lane marker — a real code string, self-asserted by {@see test_this_is_the_s440_gate_suite()}, so it survives tokenisation and stays greppable. */
     private const LANE_TOKEN = 'S440MYANIMELISTGUARDT5X9';
 
     /**
      * Floors the script enforces, restated here deliberately.
      *
      * Measured on this repository's committed lock 2026-08-06: 38 packages
-     * (10 require, 28 require-dev). {@see testFloorsMatchTheScript()} keeps
+     * (10 require, 28 require-dev). {@see test_floors_match_the_script()} keeps
      * the two copies honest, so lowering the floor in the script alone reddens
      * this suite instead of quietly shrinking the gate.
      */
@@ -138,7 +166,7 @@ final class SecurityAuditCheckTest extends TestCase
     // The gate exists and is wired into CI.
     // -----------------------------------------------------------------------
 
-    public function testTheGateScriptExists(): void
+    public function test_the_gate_script_exists(): void
     {
         self::assertFileExists(self::SCRIPT);
     }
@@ -148,19 +176,19 @@ final class SecurityAuditCheckTest extends TestCase
      * token is real code (a string constant) so it survives tokenisation rather
      * than living only in a comment that php_strip_whitespace would erase.
      */
-    public function testThisIsTheS440GateSuite(): void
+    public function test_this_is_the_s440_gate_suite(): void
     {
         self::assertSame('S440MYANIMELISTGUARDT5X9', self::LANE_TOKEN);
     }
 
-    public function testTheCommittedLockExists(): void
+    public function test_the_committed_lock_exists(): void
     {
         // S440: parity requires a COMMITTED lock of the codeload-tarball deps.
         // Without it the gate measures nothing and the audit job cannot run.
         self::assertFileExists(self::REAL_LOCK);
     }
 
-    public function testTheWorkflowRunsTheGateScript(): void
+    public function test_the_workflow_runs_the_gate_script(): void
     {
         self::assertStringContainsString(
             'php scripts/security-audit-check.php',
@@ -173,7 +201,7 @@ final class SecurityAuditCheckTest extends TestCase
      * A gate that only runs on demand is not a gate. The workflow must fire on
      * pull requests, which is the event the audit is meant to block.
      */
-    public function testTheWorkflowRunsOnPullRequests(): void
+    public function test_the_workflow_runs_on_pull_requests(): void
     {
         self::assertMatchesRegularExpression(
             '/^\s*pull_request:?\s*$/m',
@@ -187,7 +215,7 @@ final class SecurityAuditCheckTest extends TestCase
      * because the new job carries a comment explaining what `--no-dev` did, and
      * a check that matches its own documentation proves nothing.
      */
-    public function testTheWorkflowDoesNotExcludeDevelopmentDependencies(): void
+    public function test_the_workflow_does_not_exclude_development_dependencies(): void
     {
         $yaml = $this->workflowWithoutComments();
 
@@ -206,7 +234,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('php scripts/security-audit-check.php', $yaml);
     }
 
-    public function testTheAuditJobIsNotNeutered(): void
+    public function test_the_audit_job_is_not_neutered(): void
     {
         $job = $this->auditJob();
 
@@ -227,7 +255,7 @@ final class SecurityAuditCheckTest extends TestCase
      * The flags are read from the declared constant rather than grepped out of
      * the script body, so this cannot accidentally match a comment.
      */
-    public function testTheAuditIsInvokedWithoutTheDevExclusion(): void
+    public function test_the_audit_is_invoked_without_the_dev_exclusion(): void
     {
         $flags = $this->auditArguments();
 
@@ -248,10 +276,10 @@ final class SecurityAuditCheckTest extends TestCase
      * and only `run:` value must be exactly the bare gate invocation. No shell
      * operators (`||`, `&&`, `;`), no redirections, no env-prefix games, and no
      * block scalar hiding extra lines. Step-level `continue-on-error` and `if:`
-     * are already caught by {@see testTheAuditJobIsNotNeutered()} — its slice
+     * are already caught by {@see test_the_audit_job_is_not_neutered()} — its slice
      * runs from `composer-audit:` to end-of-file — so they are not duplicated.
      */
-    public function testTheAuditRunLineIsTheBareGateInvocation(): void
+    public function test_the_audit_run_line_is_the_bare_gate_invocation(): void
     {
         $matches = [];
         $count   = preg_match_all('/^\s*run:[ \t]*(.*?)[ \t]*$/m', $this->auditJob(), $matches);
@@ -286,11 +314,11 @@ final class SecurityAuditCheckTest extends TestCase
      *  2. Inside its body (comments token-stripped, so prose cannot satisfy the
      *     regex) exactly one process spawn must take its argv from the constant.
      *  3. The string literal 'audit' may appear exactly once in the whole script.
-     *     {@see testTheAuditIsInvokedWithoutTheDevExclusion()} proves that
+     *     {@see test_the_audit_is_invoked_without_the_dev_exclusion()} proves that
      *     occurrence sits inside the constant declaration, so no inline audit
      *     argv can exist anywhere — at any call site, in either quoting style.
      */
-    public function testTheComposerAuditSpawnBuildsItsArgvFromTheConstant(): void
+    public function test_the_composer_audit_spawn_builds_its_argv_from_the_constant(): void
     {
         $source = (string) file_get_contents(self::SCRIPT);
         $body   = $this->functionBody($source, 'captureAuditPayload');
@@ -319,7 +347,7 @@ final class SecurityAuditCheckTest extends TestCase
         );
     }
 
-    public function testFloorsMatchTheScript(): void
+    public function test_floors_match_the_script(): void
     {
         $source = (string) file_get_contents(self::SCRIPT);
 
@@ -336,11 +364,54 @@ final class SecurityAuditCheckTest extends TestCase
         );
     }
 
+    public function test_the_codacy_upload_step_carries_the_committed_if_predicate(): void
+    {
+        $step = $this->codacyUploadStep();
+
+        self::assertStringContainsString(
+            'uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699',
+            $step,
+            'the slice must be the real Codacy upload step, not an empty window.',
+        );
+
+        $flat = (string) preg_replace('/\s+/', ' ', $step);
+
+        self::assertSame(
+            1,
+            preg_match('/ if: (?:>- )?(.+?) with: /', $flat, $matches),
+            'the Codacy step must carry exactly one if: predicate ahead of its with: block.',
+        );
+
+        $predicate = (string) ($matches[1] ?? '');
+        $expected  = '${{ vars.CODACY_COVERAGE_ENABLED == \'true\''
+            . ' && (github.event_name == \'push\''
+            . ' || github.event.pull_request.head.repo.full_name == github.repository) }}';
+
+        self::assertSame(
+            $expected,
+            trim($predicate),
+            'The enable switch and the MAL-01 same-repo clause ARE the security boundary: deleting '
+            . 'either sends the Codacy API token into fork-controlled contexts with a green CI '
+            . '(finding phlix-myanimelist-010).',
+        );
+    }
+
+    public function test_the_phpunit_job_is_never_neutered_with_continue_on_error(): void
+    {
+        self::assertStringNotContainsString(
+            'continue-on-error',
+            $this->phpunitJob(),
+            'A continue-on-error anywhere in the phpunit job — most dangerously on the coverage '
+            . 'upload that carries the Codacy token — turns a failing gate green without touching '
+            . 'the predicate (finding phlix-myanimelist-010).',
+        );
+    }
+
     // -----------------------------------------------------------------------
     // The corpus is stated out loud.
     // -----------------------------------------------------------------------
 
-    public function testItPrintsTheCorpusItExamined(): void
+    public function test_it_prints_the_corpus_it_examined(): void
     {
         $runtime = self::MIN_PACKAGES;
         $dev     = self::MIN_DEV_PACKAGES;
@@ -370,7 +441,7 @@ final class SecurityAuditCheckTest extends TestCase
      *
      * @throws JsonException
      */
-    public function testTheDefaultCorpusIsTheReposOwnLock(): void
+    public function test_the_default_corpus_is_the_repos_own_lock(): void
     {
         /** @var array{packages: list<array<string, mixed>>, packages-dev: list<array<string, mixed>>} $lock */
         $lock    = json_decode((string) file_get_contents(self::REAL_LOCK), true, 512, JSON_THROW_ON_ERROR);
@@ -402,7 +473,7 @@ final class SecurityAuditCheckTest extends TestCase
         );
     }
 
-    public function testACorpusBelowTheTotalFloorFails(): void
+    public function test_a_corpus_below_the_total_floor_fails(): void
     {
         $result = $this->runGate($this->payload(['advisories' => []]), $this->lock(0, self::MIN_DEV_PACKAGES));
 
@@ -421,7 +492,7 @@ final class SecurityAuditCheckTest extends TestCase
      * The direct anti-regression: a lock whose dev half has been emptied — which
      * is exactly what `--no-dev` produces — must not read as a clean audit.
      */
-    public function testACorpusWithNoDevelopmentPackagesFails(): void
+    public function test_a_corpus_with_no_development_packages_fails(): void
     {
         $result = $this->runGate(
             $this->payload(['advisories' => []]),
@@ -436,7 +507,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('Do NOT restore --no-dev', $result['output']);
     }
 
-    public function testAMissingLockFails(): void
+    public function test_a_missing_lock_fails(): void
     {
         $result = $this->runGate($this->payload(['advisories' => []]), $this->workDir . '/absent.lock');
 
@@ -444,7 +515,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('::error::composer.lock not found', $result['output']);
     }
 
-    public function testAnUnparseableLockFails(): void
+    public function test_an_unparseable_lock_fails(): void
     {
         $path = $this->workDir . '/broken.lock';
         file_put_contents($path, '{ "packages": ');
@@ -455,7 +526,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('is not parseable JSON', $result['output']);
     }
 
-    public function testALockWithoutAPackagesKeyFails(): void
+    public function test_a_lock_without_a_packages_key_fails(): void
     {
         $path = $this->workDir . '/notalock.lock';
         file_put_contents($path, '{"hello":"world"}');
@@ -475,7 +546,7 @@ final class SecurityAuditCheckTest extends TestCase
      * that lives in `require-dev`. With no audit gate, or with a `--no-dev` one,
      * this was invisible.
      */
-    public function testAnAdvisoryAgainstADevelopmentDependencyBlocks(): void
+    public function test_an_advisory_against_a_development_dependency_blocks(): void
     {
         $lock = $this->lock(
             self::MIN_PACKAGES,
@@ -513,7 +584,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('https://github.com/advisories/GHSA-hmqg-cxww-wqhq', $result['output']);
     }
 
-    public function testAnAdvisoryAgainstARuntimeDependencyBlocksAndIsLabelledAsSuch(): void
+    public function test_an_advisory_against_a_runtime_dependency_blocks_and_is_labelled_as_such(): void
     {
         $lock = $this->lock(
             self::MIN_PACKAGES,
@@ -547,7 +618,7 @@ final class SecurityAuditCheckTest extends TestCase
      * an empty advisory set. Without this the red above could be produced by
      * anything at all.
      */
-    public function testTheSameCorpusPassesWhenThereAreNoAdvisories(): void
+    public function test_the_same_corpus_passes_when_there_are_no_advisories(): void
     {
         $lock = $this->lock(
             self::MIN_PACKAGES,
@@ -566,7 +637,7 @@ final class SecurityAuditCheckTest extends TestCase
     // Advisory-only findings are loud but do not block.
     // -----------------------------------------------------------------------
 
-    public function testAbandonedPackagesWarnLoudlyButDoNotBlock(): void
+    public function test_abandoned_packages_warn_loudly_but_do_not_block(): void
     {
         $lock = $this->lock(
             self::MIN_PACKAGES,
@@ -592,7 +663,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('Security audit passed.', $result['output']);
     }
 
-    public function testAnAdvisoryStillBlocksWhenAbandonedPackagesArePresent(): void
+    public function test_an_advisory_still_blocks_when_abandoned_packages_are_present(): void
     {
         $lock = $this->lock(
             self::MIN_PACKAGES,
@@ -620,7 +691,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('::error::Security audit FAILED', $result['output']);
     }
 
-    public function testConfigIgnoredAdvisoriesAreReportedAsAcknowledgedNotHidden(): void
+    public function test_config_ignored_advisories_are_reported_as_acknowledged_not_hidden(): void
     {
         $lock = $this->lock(
             self::MIN_PACKAGES,
@@ -655,7 +726,7 @@ final class SecurityAuditCheckTest extends TestCase
     // Cannot-measure must fail, never skip.
     // -----------------------------------------------------------------------
 
-    public function testAnUnreachableAdvisoryRepositoryFails(): void
+    public function test_an_unreachable_advisory_repository_fails(): void
     {
         $result = $this->runGate(
             $this->payload(['advisories' => [], 'unreachable-repositories' => ['https://repo.packagist.org']]),
@@ -669,7 +740,7 @@ final class SecurityAuditCheckTest extends TestCase
         );
     }
 
-    public function testAMissingPayloadFails(): void
+    public function test_a_missing_payload_fails(): void
     {
         $result = $this->runGate(
             $this->workDir . '/absent.json',
@@ -680,7 +751,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('does not exist', $result['output']);
     }
 
-    public function testAnEmptyPayloadFails(): void
+    public function test_an_empty_payload_fails(): void
     {
         $path = $this->workDir . '/empty.json';
         file_put_contents($path, "   \n");
@@ -691,7 +762,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('is empty', $result['output']);
     }
 
-    public function testAnUnparseablePayloadFails(): void
+    public function test_an_unparseable_payload_fails(): void
     {
         $path = $this->workDir . '/bad.json';
         file_put_contents($path, 'not json at all');
@@ -702,7 +773,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('is not parseable JSON', $result['output']);
     }
 
-    public function testAPayloadWithoutAnAdvisoriesKeyFails(): void
+    public function test_a_payload_without_an_advisories_key_fails(): void
     {
         $result = $this->runGate(
             $this->payload(['something-else' => []]),
@@ -713,7 +784,7 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertStringContainsString('has no "advisories" key', $result['output']);
     }
 
-    public function testAMissingComposerBinaryFailsInsteadOfSkipping(): void
+    public function test_a_missing_composer_binary_fails_instead_of_skipping(): void
     {
         $result = $this->runGate(
             null,
@@ -863,6 +934,52 @@ final class SecurityAuditCheckTest extends TestCase
         );
 
         return $job;
+    }
+
+    /**
+     * The phpunit job window of the workflow (up to, not including, the audit
+     * job), comments stripped. The Codacy upload step lives here; the audit job
+     * is separately pinned last, so both slice boundaries fail loud if either
+     * job is renamed or reordered.
+     */
+    private function phpunitJob(): string
+    {
+        $yaml  = $this->workflowWithoutComments();
+        $start = strpos($yaml, "\n  phpunit:");
+        $end   = strpos($yaml, "\n  composer-audit:");
+
+        self::assertNotFalse($start, 'the workflow must declare a phpunit job');
+        self::assertNotFalse($end, 'the workflow must declare the composer-audit job');
+        self::assertGreaterThan($start, $end, 'the phpunit job must come before the audit job');
+
+        return substr($yaml, $start, $end - $start);
+    }
+
+    /**
+     * The Codacy upload step inside the phpunit job, sliced from its name to
+     * the next step start (or the job's end), comments stripped, so the pinned
+     * `if:` is read from the step itself rather than from prose or from a
+     * neighbouring step.
+     */
+    private function codacyUploadStep(): string
+    {
+        $job   = $this->phpunitJob();
+        $start = strpos($job, '- name: Upload coverage to Codacy');
+
+        self::assertNotFalse(
+            $start,
+            'the phpunit job must contain the Codacy upload step; deleting it silently is drift '
+            . 'this pin refuses to paper over (README.md and the testing rules both describe it)',
+        );
+
+        $rest = substr($job, $start);
+        $cut  = strlen($rest);
+
+        if (preg_match('/\n {6}- /', $rest, $boundary, PREG_OFFSET_CAPTURE) === 1) {
+            $cut = (int) $boundary[0][1];
+        }
+
+        return substr($rest, 0, $cut);
     }
 
     /**

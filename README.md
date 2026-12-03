@@ -47,18 +47,23 @@ rate-limit pauses additionally rely on the **Swoole coroutine runtime hooks**
 worker; unhooked, both are real blocking calls — see *Coroutine regime gate*
 under MAL API Notes.
 
-Separately from the require set, the host **capability** to consult plugin
-metadata sources needs a Phlix server built **after the `v1.2.3` tag**.
-`plugin.json` declares `phlix_min_server_version: "1.2.0"`; that floor covers
-the install / configure / enable mechanics only. The host code that consults
-and consumes plugin sources landed on `phlix-server` master after the newest
-v1.2.x tag, and every host build through v1.2.3 self-reports version `1.2.3`
-(its published version constant is frozen there), so no manifest floor can
-separate the two eras — raising the declared value is an open owner decision.
-On a 1.2.0–1.2.3 tagged host an installed, configured, enabled plugin nothing
-errors and nothing logs — items simply never receive MAL-sourced metadata,
-because no code in those builds consults it. On a post-v1.2.3 build enabling
-is still not enough: see *After enabling*.
+**Phlix server (capability).** Separately from the require set, the host
+capability to consult plugin metadata sources needs a Phlix server built
+**after the `v1.2.3` tag**. `plugin.json` declares
+`phlix_min_server_version: "1.2.0"`; that floor covers the install /
+configure / enable mechanics only. The host code that consults and consumes
+plugin sources landed on `phlix-server` master after the newest v1.2.x tag,
+and the self-reported version constant trailed the tags: the v1.2.3 release
+itself still reports `1.2.2`, and the `1.2.3` value first appears on builds
+from 2026-08-05 onward. Builds carrying the consultation capability while
+still reporting `1.2.2` (2026-07-21 through 2026-08-04) are indistinguishable
+from the incapable tagged hosts, so no manifest floor keyed to the
+self-reported version can cleanly separate the eras — raising the declared
+value is an open owner decision. On a 1.2.0–1.2.3 tagged host, an installed,
+configured, enabled plugin errors nothing and logs nothing — items simply
+never receive MAL-sourced metadata, because no code in those builds consults
+it. On a post-v1.2.3 build enabling is still not enough: see the
+*After enabling* section below.
 
 ## Install
 

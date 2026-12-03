@@ -1730,4 +1730,237 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
     }
+
+    /**
+     * phlix-myanimelist-005/-050 single-flight harness: a driver wired for
+     * cooperative concurrency.
+     *
+     * The fake clock, rate-limit sleep and cooperative tick all read/advance a
+     * shared fake time ($counters->now) and YIELD the current Fiber, so two
+     * lookups genuinely interleave at the provider's wait legs — the hermetic
+     * stand-in for the Swoole coroutine regime the provider runs under in
+     * production. Unlike {@see self::makeProvider()}'s synchronous fake, this
+     * client DEFERS resolution: a response never arrives in the same
+     * instruction that issued the request (no real socket does), so the test
+     * scheduler can prove both lookups reached the same flight before any of
+     * them completes. Counters (all on $counters):
+     *
+     *  ->requests  transport requests actually issued (one per flight);
+     *  ->slots     rate-limit SLEEPS taken (sleep-less reservations are read
+     *              from the limiter state via {@see self::lastRequestTimestampOf()}).
+     */
+    private function makeFiberProvider(array $responses, \stdClass $counters): MyanimelistMetadataProvider
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $fakeClient = new class ($responses, $counters) extends Client {
+            /** @var array<int, array{0: Response, 1: array<string, mixed>}> */
+            public array $pending = [];
+
+            /** @param array<string, Response> $responses */
+            public function __construct(private array $responses, private \stdClass $counters)
+            {
+                // Deliberately skip parent::__construct(): the real ctor builds
+                // a ConnectionPool + coroutine Channel that need a running loop.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->counters->requests++;
+
+                foreach ($this->responses as $needle => $response) {
+                    if (str_contains($url, $needle)) {
+                        $this->pending[] = [$response, $options];
+
+                        return null;
+                    }
+                }
+
+                if (isset($options['error'])) {
+                    ($options['error'])(new \RuntimeException('no stub for ' . $url));
+                }
+
+                return null;
+            }
+
+            /** Deliver every stored response — the event loop's role. */
+            public function firePending(): void
+            {
+                while ($this->pending !== []) {
+                    [$response, $options] = array_shift($this->pending);
+                    ($options['success'])($response);
+                }
+            }
+        };
+
+        $counters->requests = 0;
+        $counters->slots = 0;
+        $counters->transport = $fakeClient;
+
+        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($provider, $fakeClient);
+
+        $provider->setClockForTest(static function () use ($counters): float {
+            return $counters->now;
+        });
+
+        $provider->setTimerSleepForTest(static function (float $seconds) use ($counters): void {
+            $counters->slots++;
+            $counters->now += $seconds;
+
+            if (\Fiber::getCurrent() !== null) {
+                \Fiber::suspend();
+            }
+        });
+
+        $provider->setWaitTickForTest(static function () use ($counters): void {
+            // Same step as the provider's WAIT_INTERVAL_SEC (private const;
+            // the literal is the value, and only the fake clock sees it).
+            $counters->now += 0.001;
+
+            if (\Fiber::getCurrent() !== null) {
+                \Fiber::suspend();
+            }
+        });
+
+        return $provider;
+    }
+
+    /**
+     * Round-robin the fibers till rest, delivering deferred transport responses
+     * between rounds — the scheduler role the event loop plays in production.
+     *
+     * @param array<int, \Fiber> $fibers
+     */
+    private function driveUntilDone(array $fibers, \stdClass $counters): void
+    {
+        for ($round = 0; $round < 100; $round++) {
+            $counters->transport->firePending();
+
+            $live = false;
+            foreach ($fibers as $fiber) {
+                if ($fiber->isSuspended()) {
+                    $fiber->resume();
+                    $live = true;
+                } elseif (!$fiber->isTerminated()) {
+                    $fiber->start();
+                    $live = true;
+                }
+            }
+
+            if (!$live) {
+                return;
+            }
+        }
+
+        $this->fail('single-flight fiber driver did not quiesce within 100 rounds');
+    }
+
+    /**
+     * The limiter's reserved-slot state, read from the private property. Each
+     * reservation pushes the next-free-slot instant to at least
+     * last + RATE_LIMIT_INTERVAL_SEC, so the value reveals how many
+     * reservations a sequence of lookups actually made under a controlled
+     * fake clock.
+     */
+    private function lastRequestTimestampOf(MyanimelistMetadataProvider $provider): float
+    {
+        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'lastRequestTimestamp');
+        $prop->setAccessible(true);
+
+        /** @var float $value */
+        $value = $prop->getValue($provider);
+
+        return $value;
+    }
+
+    /**
+     * phlix-myanimelist-005/-050: two CONCURRENT lookups of one cold URL must
+     * collapse into a single in-flight flight — the second lookup joins the
+     * first's pending entry instead of burning its own rate-limiter slot and
+     * its own round trip, and both callers receive the same body.
+     *
+     * PRE-FIX THIS IS RED BY DESIGN (measure-from-red): both fibers pass the
+     * cold cache check, reserve their own limiter slot and issue their own
+     * request — 2 requests, the limiter advanced by a second interval.
+     */
+    public function test_two_concurrent_lookups_of_one_cold_url_collapse_to_one_request_and_one_slot(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+        $base = $counters->now;
+
+        $provider = $this->makeFiberProvider([
+            'api.myanimelist.net' => new Response(200, [], '{"id":1,"title":"Cowboy Bebop","mean":8.75}'),
+        ], $counters);
+
+        $url = 'https://api.myanimelist.net/v2/anime/1';
+
+        $first = new \Fiber(static fn (): ?array => $provider->httpGetJson($url));
+        $second = new \Fiber(static fn (): ?array => $provider->httpGetJson($url));
+
+        // Both lookups start before ANY response is delivered: the first parks
+        // mid-flight with its pending entry registered, the second must find
+        // it there — that is the single-flight join this step funds.
+        $this->driveUntilDone([$first, $second], $counters);
+
+        $this->assertSame(1, $counters->requests, 'concurrent lookups of one cold URL must cost exactly ONE transport request');
+        $this->assertSame($base, $this->lastRequestTimestampOf($provider), 'the follower must not reserve a second rate-limiter slot behind the in-flight leader (each reservation pushes the reserved-slot state a full interval)');
+        $this->assertSame(0, $counters->slots, 'no rate-limit sleep belongs to the merged flight beyond the leader itself');
+
+        $result = $first->getReturn();
+        $this->assertIsArray($result);
+        $this->assertSame(1, $result['id']);
+        $this->assertSame($result, $second->getReturn(), 'the follower receives the leader flight\'s answer unchanged');
+    }
+
+    /**
+     * phlix-myanimelist-050: search() is a TWO-HOP path — findIdByTitle then
+     * fetchAnimeMetadata — so one title lookup costs two sequential
+     * rate-limited requests (the README's effective 2×1/s). Two CONCURRENT
+     * searches of one title must coalesce BOTH hops through the in-flight
+     * map: one search-URL request + one details-URL request in total.
+     *
+     * The follower's details hop is served from the in-flight join plus the
+     * just-populated cache — pre-fix code issues all FOUR requests
+     * (measure-from-red).
+     */
+    public function test_concurrent_searches_coalesce_both_hops_of_the_two_hop_path(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+        $base = $counters->now;
+
+        $search = '{"data":[{"node":{"id":1,"title":"Cowboy Bebop","alternative_titles":{"synonyms":[]}}}]}';
+        $detail = json_encode([
+            'id'           => 1,
+            'title'        => 'Cowboy Bebop',
+            'main_picture' => ['large' => 'https://cdn.myanimelist.net/poster-l.jpg'],
+            'synopsis'     => 'In the year 2071...',
+            'media_type'   => 'tv',
+        ]) ?: '{}';
+
+        $provider = $this->makeFiberProvider([
+            '/v2/anime?q=' => new Response(200, [], $search),
+            '/v2/anime/1?' => new Response(200, [], $detail),
+        ], $counters);
+
+        $first = new \Fiber(static fn (): array => $provider->search('Cowboy Bebop'));
+        $second = new \Fiber(static fn (): array => $provider->search('Cowboy Bebop'));
+
+        $this->driveUntilDone([$first, $second], $counters);
+
+        $this->assertSame(2, $counters->requests, 'two concurrent 2-hop searches must cost ONE search request + ONE details request, not four');
+        $this->assertSame($base + 1.0, $this->lastRequestTimestampOf($provider), 'exactly two limiter reservations for the merged 2-hop flow (pre-fix: four)');
+        $this->assertSame(1, $counters->slots, 'the only limiter sleep is the leader\'s second hop behind the first hop\'s interval');
+
+        $result = $first->getReturn();
+        $this->assertCount(1, $result);
+        $this->assertSame('Cowboy Bebop', $result[0]['title']);
+        $this->assertSame('In the year 2071...', $result[0]['overview'], 'the details hop must have enriched the merged result');
+        $this->assertSame($result, $second->getReturn(), 'the follower search must receive the leader flight\'s answer unchanged');
+    }
 }

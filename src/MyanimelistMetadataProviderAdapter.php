@@ -84,6 +84,14 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
      * (exact > prefix > contains, incl. alternative titles); we return the
      * single best-scoring match, not MAL's top-ranked row.
      *
+     * COST, honestly: this is a TWO-HOP path — the ID search and the details
+     * enrichment are two sequential rate-limited requests (finding -050), so
+     * one title lookup costs up to 2 limiter slots and ~2 s of limiter
+     * pacing per worker: the effective ceiling for search is 2×1/s, not 1/s.
+     * Duplicate concurrent lookups of the same URL coalesce through the
+     * provider's single-flight map (phlix-myanimelist-005), but the two
+     * DISTINCT hops of one search never merge — that is MAL's API shape.
+     *
      * @param string               $query   Search query (e.g. anime title).
      * @param array<string, mixed> $options Search options (year/language); unused
      *                                       by MAL but accepted for contract parity.

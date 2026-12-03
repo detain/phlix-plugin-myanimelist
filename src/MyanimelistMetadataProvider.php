@@ -46,6 +46,11 @@ use Workerman\Timer;
  * - In-memory response caching — identical URLs are served from memory while
  *   fresh (1-hour TTL) and the cache is capped (512 entries, oldest evicted),
  *   so a resident worker's view of MAL cannot freeze at a stale snapshot
+ * - Single-flight coalescing (phlix-myanimelist-005/-050): a URL that is
+ *   already being fetched is never re-requested by a second concurrent
+ *   lookup — joiners await the one flight and read its parked answer, so
+ *   duplicate searches/details in the same worker cost one limiter slot and
+ *   one round trip instead of each reserving its own
  * - NSFW default-deny: no `nsfw`/`nsfw_all` parameter is ever sent, so adult
  *   entries are excluded from search results and unresolvable via details;
  *   the details `rating` classification is surfaced as `adult_rating` for
@@ -428,6 +433,29 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @var array<string, float>
      */
     private array $negativeCache = [];
+
+    /**
+     * Single-flight map of in-progress transports: md5(url) => true while a
+     * {@see httpGetJson()} flight for that URL is between registration and
+     * completion.
+     *
+     * phlix-myanimelist-005/-050: between the cold-cache check and the
+     * transport response there are two cooperative yield legs (the limiter
+     * sleep and the deadline-loop tick) — enough for other coroutines to
+     * start the SAME lookup, each reserving its own limiter slot and issuing
+     * its own request. Registering the flight SYNCHRONOUSLY before the first
+     * yield makes that window atomic: a concurrent lookup of the same URL
+     * finds the entry, waits the flight out via {@see awaitFlight()} and
+     * answers from the memory the leader just populated. Under the
+     * cooperative regime all code between yields is atomic, so the map needs
+     * no locking; over-cap responses and failed flights leave no parked
+     * answer, and the waiter then takes its own fresh flight (the documented
+     * per-URL contract). Dropped on {@see onDisable()} like every other
+     * per-enable transport state.
+     *
+     * @var array<string, true>
+     */
+    private array $inFlight = [];
 
     /**
      * PG-171 lifecycle latch, closed by {@see onDisable()}.
@@ -1051,6 +1079,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         // re-enable must not inherit negative results earned under the
         // previous enable.
         $this->negativeCache = [];
+        // phlix-myanimelist-005/-050: in-flight records drop with the rest of
+        // the per-enable transport state; a parked leader's unset in its
+        // finally is then a harmless no-op.
+        $this->inFlight = [];
         // phlix-myanimelist-027: drop the pooled client so a re-enabled
         // same instance builds a fresh transport rather than reusing one
         // opened under the previous enable.
@@ -1176,13 +1208,20 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * cache side-effect.
      *
      * Order of legs: fresh cache hit → fresh 404 tombstone → coroutine-regime
-     * gate ({@see coroutineHooksActive()}) → rate limiter → transport. The gate
-     * is the fail-fast for unhooked runtimes (phlix-myanimelist-001): below it
-     * every wait leg (the deadline-loop tick and the rate-limit sleep) blocks
-     * the resident worker outright, so an unhooked worker is refused with one
-     * warning instead of burning 11 s per lookup / up to the back-off cap per
-     * 429. Cache hits stay served — reading memory never blocks, and a fresh
+     * gate ({@see coroutineHooksActive()}) → single-flight join / flight
+     * registration ({@see self::$inFlight}) → rate limiter → post-sleep memory
+     * re-check → transport. The gate is the fail-fast for unhooked runtimes
+     * (phlix-myanimelist-001): below it every wait leg (the deadline-loop
+     * tick, the rate-limit sleep and the flight await) blocks the resident
+     * worker outright, so an unhooked worker is refused with one warning
+     * instead of burning 11 s per lookup / up to the back-off cap per 429.
+     * Cache hits stay served — reading memory never blocks, and a fresh
      * tombstone answers before any budget is spent (phlix-myanimelist-023).
+     * The flight map closes the window between the cold-cache check and the
+     * response so concurrent lookups of one URL cost a single limiter slot
+     * and a single round trip (phlix-myanimelist-005/-050); a follower whose
+     * leader parked no answer (failure / over-cap uncached) takes a fresh
+     * flight, and a leader bound-exceeded await answers no-result.
      *
      * @param string $url Absolute MAL API URL (already query-encoded).
      *
@@ -1199,35 +1238,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     protected function httpGetJson(string $url): ?array
     {
         $cacheKey = md5($url);
-        $now = ($this->clock)();
-        if (isset($this->cache[$cacheKey])) {
-            /** @var array{0: array<string, mixed>, 1: float} $entry */
-            $entry = $this->cache[$cacheKey];
-            if ($now - $entry[1] < self::CACHE_TTL_SEC) {
-                // phlix-myanimelist-024: LRU touch — re-insert the hit entry
-                // so eviction order tracks USAGE, not the fetch that happened
-                // to come first. PHP arrays preserve insertion order, so the
-                // re-set moves this key to the back and the front becomes the
-                // least-recently-used entry the write leg evicts.
-                unset($this->cache[$cacheKey]);
-                $this->cache[$cacheKey] = $entry;
 
-                return $entry[0];
-            }
-
-            // Fresh-window expired: drop the entry and refetch.
-            unset($this->cache[$cacheKey]);
-        }
-
-        // phlix-myanimelist-023: fresh 404 tombstone — answer absence at zero
-        // transport and zero rate-limiter cost, ahead of every wait/slot leg.
-        if (isset($this->negativeCache[$cacheKey])) {
-            if ($now < $this->negativeCache[$cacheKey]) {
-                return null;
-            }
-
-            // Tombstone aged out: the id gets another live attempt.
-            unset($this->negativeCache[$cacheKey]);
+        $memory = $this->readMemoryAnswer($cacheKey);
+        if ($memory['hit']) {
+            return $memory['value'];
         }
 
         // phlix-myanimelist-001: coroutine-regime gate. Every wait leg below
@@ -1256,16 +1270,133 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             return null;
         }
 
-        $this->enforceRateLimit();
+        // phlix-myanimelist-005/-050: single-flight join. Registering the
+        // flight below happens SYNCHRONOUSLY with the limiter reservation, so
+        // "checked, not cached yet, fetching" is one atomic window: a
+        // concurrent lookup of the same URL finds the entry here and waits
+        // the flight out instead of burning its own rate-limiter slot and its
+        // own round trip. Under the cooperative regime every step between
+        // yields is atomic, so no locking is needed.
+        if (isset($this->inFlight[$cacheKey])) {
+            if (!$this->awaitFlight($cacheKey)) {
+                $this->logger?->debug('MAL in-flight wait reached its bound; this lookup answers no-result while the leader flight may still be running');
 
-        $response = $this->requestAndWait($url);
-        if ($response === null) {
-            $this->logger?->debug('MAL API produced no response; the next lookup will fetch again');
+                return null;
+            }
 
-            return null;
+            $memory = $this->readMemoryAnswer($cacheKey);
+            if ($memory['hit']) {
+                return $memory['value'];
+            }
+
+            // The leader's flight completed but parked no answer (a failed
+            // lookup, or an over-cap response served uncached): this lookup
+            // takes its own fresh flight — the map itself now guarantees no
+            // two callers hit the transport for one URL at once.
         }
 
-        return $this->handleResponseObject($cacheKey, $response);
+        $this->inFlight[$cacheKey] = true;
+        try {
+            $this->enforceRateLimit();
+
+            // phlix-myanimelist-005: belt re-check AFTER the limiter sleep.
+            // With the map above this window is already closed for same-URL
+            // flights; it is kept as the literal repair for the original
+            // race — a flight parked behind the limiter must wake to memory
+            // first, not to the transport — and as robustness against future
+            // reordering of the legs.
+            $memory = $this->readMemoryAnswer($cacheKey);
+            if ($memory['hit']) {
+                return $memory['value'];
+            }
+
+            $response = $this->requestAndWait($url);
+            if ($response === null) {
+                $this->logger?->debug('MAL API produced no response; the next lookup will fetch again');
+
+                return null;
+            }
+
+            return $this->handleResponseObject($cacheKey, $response);
+        } finally {
+            unset($this->inFlight[$cacheKey]);
+        }
+    }
+
+    /**
+     * This process's answer for a URL from resident memory only — the fresh
+     * positive cache entry or a fresh 404 tombstone.
+     *
+     * The positive leg carries the LRU touch (phlix-myanimelist-024) and the
+     * aged negative leg drops its tombstone, exactly as the inline reads in
+     * {@see httpGetJson()} always did; expired residue is removed as a side
+     * effect. Consumed at every memory decision point of the single-flight
+     * flow: the top of a lookup, the post-wait read of a joined flight, and
+     * the post-limiter belt (phlix-myanimelist-005). Never yields, so callers
+     * can compose it into atomic windows.
+     *
+     * @return array{hit: bool, value: array<string, mixed>|null} `hit` means
+     *     `value` IS the answer (null = fresh 404 tombstone); a miss means
+     *     memory is silent and a transport leg must decide.
+     */
+    private function readMemoryAnswer(string $cacheKey): array
+    {
+        $now = ($this->clock)();
+
+        if (isset($this->cache[$cacheKey])) {
+            /** @var array{0: array<string, mixed>, 1: float} $entry */
+            $entry = $this->cache[$cacheKey];
+            if ($now - $entry[1] < self::CACHE_TTL_SEC) {
+                // phlix-myanimelist-024: LRU touch — re-insert the hit entry
+                // so eviction order tracks USAGE, not the fetch that happened
+                // to come first. PHP arrays preserve insertion order, so the
+                // re-set moves this key to the back and the front becomes the
+                // least-recently-used entry the write leg evicts.
+                unset($this->cache[$cacheKey]);
+                $this->cache[$cacheKey] = $entry;
+
+                return ['hit' => true, 'value' => $entry[0]];
+            }
+
+            // Fresh-window expired: drop the entry and refetch.
+            unset($this->cache[$cacheKey]);
+        }
+
+        // phlix-myanimelist-023: fresh 404 tombstone — answer absence at zero
+        // transport and zero rate-limiter cost, ahead of every wait/slot leg.
+        if (isset($this->negativeCache[$cacheKey])) {
+            if ($now < $this->negativeCache[$cacheKey]) {
+                return ['hit' => true, 'value' => null];
+            }
+
+            // Tombstone aged out: the id gets another live attempt.
+            unset($this->negativeCache[$cacheKey]);
+        }
+
+        return ['hit' => false, 'value' => null];
+    }
+
+    /**
+     * Cooperatively wait out the flight another caller started for this URL.
+     *
+     * Same deadline idiom as {@see requestAndWait()}: a leader whose flight
+     * outlives the request budget plus grace is wedged, and a follower must
+     * not spin forever behind one.
+     *
+     * @return bool true = the flight finished (consult memory for its
+     *     answer); false = the wait bound elapsed with the leader still in
+     *     flight — the caller answers no-result rather than double-booking
+     *     MAL with a request the leader may still be sending.
+     */
+    private function awaitFlight(string $cacheKey): bool
+    {
+        $deadline = ($this->clock)() + self::HTTP_TIMEOUT_SEC + 1.0;
+
+        while (isset($this->inFlight[$cacheKey]) && ($this->clock)() < $deadline) {
+            ($this->waitTick)();
+        }
+
+        return !isset($this->inFlight[$cacheKey]);
     }
 
     /**

@@ -198,7 +198,14 @@ Like the adapter-routed bridge calls, it honors the PG-171 disable latch: after
   interval) so one pathological response can never park a resident worker
   (the pause yields to the event loop only under Swoole runtime hooks; in an
   unhooked worker the regime gate below refuses the lookup before a pause is
-  ever scheduled)
+  ever scheduled). A **title search is a two-hop path** (ID search, then
+  details enrichment — two distinct URLs), so its effective limiter cost is
+  **2×1/s per worker** — up to 2 slots and ~2 s of pacing per search.
+  Duplicate concurrent lookups of the **same** URL coalesce through a
+  single-flight map: a joiner awaits the one in-progress flight and reads its
+  parked answer instead of reserving its own slot and re-fetching (a failed
+  or over-cap flight parks no answer, and the joiner then takes a fresh
+  flight itself)
 - **Coroutine regime gate**: every cooperative timing above assumes the Swoole
   runtime hooks (`ext-swoole`) are active in the resident worker — without
   them `usleep` and `Timer::sleep()` are real blocking calls. The provider

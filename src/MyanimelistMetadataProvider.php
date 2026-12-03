@@ -257,8 +257,9 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     /**
      * Maximum number of entries kept in the in-memory response cache.
      *
-     * Writes evict the least-recently-inserted entry beyond this bound,
-     * capping per-worker memory growth.
+     * Writes evict the least-recently-USED entry beyond this bound (fresh
+     * cache reads re-insert the hit entry — phlix-myanimelist-024), capping
+     * per-worker memory growth.
      */
     private const CACHE_MAX_ENTRIES = 512;
 
@@ -277,8 +278,50 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * network-level buffering — it prevents the DECODE COST and the CACHE
      * RESIDENCY from multiplying the exposure. An over-cap response takes the
      * same path as invalid JSON: null, never cached.
+     *
+     * The raw cap alone does NOT bound residency (phlix-myanimelist-004):
+     * json_decode(…, true) materializes a PHP array at roughly 2-5x its
+     * source bytes, so the per-entry decoded bound below is what actually
+     * caps what a cache entry retains.
      */
     private const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+    /**
+     * Per-entry ceiling (bytes) on the RETAINED structure of a cached response.
+     *
+     * phlix-myanimelist-004: the count bound (512) and raw-body bound above
+     * each police one axis, but a body under the raw cap still parks a
+     * DECODED array two to five times its source size for up to
+     * {@see CACHE_TTL_SEC}, so the old nominal worst case was hundreds of KiB
+     * per entry x 512 — far past the intended residency. This bound measures
+     * the retained structure itself via {@see estimateRetainedBytes()} and
+     * declines to cache the entry; over-cap responses are SERVED once (the
+     * parsed array still answers the caller) but never parked. The wire caps
+     * above police response validity and reject outright; this one polices
+     * only cache residency, so the raw-leg accept-at-cap contract stands.
+     *
+     * The value is a disclosed tightening: legitimate MAL detail/search
+     * payloads decode to tens of KiB, so real traffic never brushes it; an
+     * over-cap URL simply behaves like an uncached one and refetches each
+     * pass. The cache's hard ceiling becomes 512 x 256 KiB = 128 MiB (was
+     * unbounded per entry), while realistic fixture-shaped payloads keep the
+     * working set at or below the nominal 8 MiB intent — pinned by
+     * MyanimelistMetadataProviderTest's 512-entry weight test.
+     */
+    private const CACHE_MAX_ENTRY_DECODED_BYTES = 256 * 1024;
+
+    /**
+     * How long (seconds) a 404 negative-cache tombstone suppresses refetch.
+     *
+     * phlix-myanimelist-023: a dead/removed MAL id in the library cost a live
+     * request AND a rate-limiter slot on every metadata pass, forever. One
+     * 404 now parks a short tombstone: within this window the URL resolves to
+     * null with zero transport and zero rate budget, after it the lookup is
+     * tried again. Short by design — unlike a 1 h success TTL, absence can be
+     * temporary (MAL restores, wrong id edited) and re-checking cheaply is
+     * the point; only the per-request cost was the bug.
+     */
+    private const NEGATIVE_CACHE_TTL_SEC = 60.0;
 
     /**
      * Fields requested from the MAL anime-details endpoint.
@@ -350,13 +393,41 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * fetch stamp].
      *
      * Entries are checked against {@see CACHE_TTL_SEC} at read time and the
-     * map is capped at {@see CACHE_MAX_ENTRIES} entries (oldest-inserted
-     * evicted on write), so a resident worker's view of MAL cannot freeze at
-     * a stale snapshot or grow without bound.
+     * map is capped at {@see CACHE_MAX_ENTRIES} entries (least-recently-used
+     * evicted on write — a fresh read re-inserts the hit entry,
+     * phlix-myanimelist-024), so a resident worker's view of MAL cannot
+     * freeze at a stale snapshot or grow without bound. Each cached entry is
+     * additionally bounded by {@see CACHE_MAX_ENTRY_DECODED_BYTES} on its
+     * retained decoded size (phlix-myanimelist-004).
      *
      * @var array<string, array{0: array<string, mixed>, 1: float}>
      */
     private array $cache = [];
+
+    /**
+     * 404 negative cache: md5(url) => monotonic expiry stamp (same base as
+     * {@see self::$clock}).
+     *
+     * phlix-myanimelist-023: a fresh tombstone short-circuits
+     * {@see httpGetJson()} to null with zero transport requests and zero
+     * rate-limiter budget, so a permanently dead id stops re-costing one
+     * request per metadata pass forever. Tombstone hits log nothing — the
+     * single debug line at the 404 response is the whole record.
+     *
+     * Deliberate scope: ONLY 404 is tombstoned. 429/503 already carry a
+     * server-paced Retry-After back-off ({@see recordRetryAfterFromResponse()})
+     * and 401/403 keep their per-attempt warning for diagnosability — an
+     * authentication repair must take effect immediately, not after a TTL
+     * (phlix-myanimelist-003 family). Cleared with the positive cache on
+     * {@see onDisable()}.
+     *
+     * Unlike {@see self::$cache}, reads here never re-insert: entries are
+     * fixed-size stamps with an absolute expiry, so FIFO order is enough to
+     * police the (shared) count bound.
+     *
+     * @var array<string, float>
+     */
+    private array $negativeCache = [];
 
     /**
      * PG-171 lifecycle latch, closed by {@see onDisable()}.
@@ -976,6 +1047,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->disabled = true;
         $this->cache = [];
+        // phlix-myanimelist-023: tombstones die with the positive cache — a
+        // re-enable must not inherit negative results earned under the
+        // previous enable.
+        $this->negativeCache = [];
         // phlix-myanimelist-027: drop the pooled client so a re-enabled
         // same instance builds a fresh transport rather than reusing one
         // opened under the previous enable.
@@ -1100,13 +1175,14 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * no reliance on a suspend return value, no "populate on the next call"
      * cache side-effect.
      *
-     * Order of legs: fresh cache hit → coroutine-regime gate
-     * ({@see coroutineHooksActive()}) → rate limiter → transport. The gate is
-     * the fail-fast for unhooked runtimes (phlix-myanimelist-001): below it
+     * Order of legs: fresh cache hit → fresh 404 tombstone → coroutine-regime
+     * gate ({@see coroutineHooksActive()}) → rate limiter → transport. The gate
+     * is the fail-fast for unhooked runtimes (phlix-myanimelist-001): below it
      * every wait leg (the deadline-loop tick and the rate-limit sleep) blocks
      * the resident worker outright, so an unhooked worker is refused with one
      * warning instead of burning 11 s per lookup / up to the back-off cap per
-     * 429. Cache hits stay served — reading memory never blocks.
+     * 429. Cache hits stay served — reading memory never blocks, and a fresh
+     * tombstone answers before any budget is spent (phlix-myanimelist-023).
      *
      * @param string $url Absolute MAL API URL (already query-encoded).
      *
@@ -1123,15 +1199,35 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     protected function httpGetJson(string $url): ?array
     {
         $cacheKey = md5($url);
+        $now = ($this->clock)();
         if (isset($this->cache[$cacheKey])) {
             /** @var array{0: array<string, mixed>, 1: float} $entry */
             $entry = $this->cache[$cacheKey];
-            if (($this->clock)() - $entry[1] < self::CACHE_TTL_SEC) {
+            if ($now - $entry[1] < self::CACHE_TTL_SEC) {
+                // phlix-myanimelist-024: LRU touch — re-insert the hit entry
+                // so eviction order tracks USAGE, not the fetch that happened
+                // to come first. PHP arrays preserve insertion order, so the
+                // re-set moves this key to the back and the front becomes the
+                // least-recently-used entry the write leg evicts.
+                unset($this->cache[$cacheKey]);
+                $this->cache[$cacheKey] = $entry;
+
                 return $entry[0];
             }
 
             // Fresh-window expired: drop the entry and refetch.
             unset($this->cache[$cacheKey]);
+        }
+
+        // phlix-myanimelist-023: fresh 404 tombstone — answer absence at zero
+        // transport and zero rate-limiter cost, ahead of every wait/slot leg.
+        if (isset($this->negativeCache[$cacheKey])) {
+            if ($now < $this->negativeCache[$cacheKey]) {
+                return null;
+            }
+
+            // Tombstone aged out: the id gets another live attempt.
+            unset($this->negativeCache[$cacheKey]);
         }
 
         // phlix-myanimelist-001: coroutine-regime gate. Every wait leg below
@@ -1384,6 +1480,24 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
                 $this->recordRetryAfterFromResponse($response);
             }
 
+            // phlix-myanimelist-023: a 404 parks a short negative-cache
+            // tombstone so a permanently dead id stops re-costing one live
+            // request per pass forever. Scope is deliberate (see
+            // $negativeCache): 404 only — Retry-After already paces 429/503,
+            // and 401/403 stay unbudgeted so an auth repair takes effect
+            // immediately.
+            if ($status === 404) {
+                $this->negativeCache[$cacheKey] = ($this->clock)() + self::NEGATIVE_CACHE_TTL_SEC;
+
+                // Fixed-size stamps; FIFO order is enough to police the cap.
+                if (count($this->negativeCache) > self::CACHE_MAX_ENTRIES) {
+                    $oldest = array_key_first($this->negativeCache);
+                    if ($oldest !== null) {
+                        unset($this->negativeCache[$oldest]);
+                    }
+                }
+            }
+
             return null;
         }
 
@@ -1446,10 +1560,29 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         // passed, the document was a JSON object, and JSON object keys are
         // strings by definition.
         /** @var array<string, mixed> $decoded */
+
+        // phlix-myanimelist-004: police the RETAINED structure, not just the
+        // wire bytes — a decoded array weighs two to five times its source,
+        // and residency (not transfer) is what the count x size cap protects.
+        // An over-cap entry is disclosed once (sizes only) and served WITHOUT
+        // caching: this leg bounds what the cache holds, it does not re-adjudicate
+        // response validity — that is the raw caps' job above.
+        $retained = self::estimateRetainedBytes($decoded);
+        if ($retained > self::CACHE_MAX_ENTRY_DECODED_BYTES) {
+            $this->logger?->warning(
+                'MAL API decoded body estimated at ' . self::formatByteSize($retained)
+                . ', over the ' . self::formatByteSize(self::CACHE_MAX_ENTRY_DECODED_BYTES)
+                . ' per-entry cache cap; response served, not cached.'
+            );
+
+            return $decoded;
+        }
+
         $this->cache[$cacheKey] = [$decoded, ($this->clock)()];
 
-        // Cap the cache: PHP arrays preserve insertion order and read hits do
-        // not re-insert, so the first key is the least-recently-fetched entry.
+        // Cap the cache: PHP arrays preserve insertion order, and fresh reads
+        // re-insert the hit entry (phlix-myanimelist-024), so the first key is
+        // the least-recently-USED entry and this evicts true LRU order.
         if (count($this->cache) > self::CACHE_MAX_ENTRIES) {
             $oldest = array_key_first($this->cache);
             if ($oldest !== null) {
@@ -1458,6 +1591,49 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
 
         return $decoded;
+    }
+
+    /**
+     * Estimate the bytes a decoded JSON document retains as a PHP array.
+     *
+     * phlix-myanimelist-004: json_decode(…, true) materializes a PHP array at
+     * roughly 2-5x its source bytes (hash buckets, zvals, per-string
+     * allocation headers), so a gate measured on the wire alone under-bounds
+     * what a cacheable entry actually holds. This walker sums string content
+     * plus per-element overhead so {@see handleResponseObject()} can refuse
+     * entries beyond {@see CACHE_MAX_ENTRY_DECODED_BYTES} BEFORE parking them.
+     *
+     * The figure is a heuristic sized to its job — order-of-magnitude fidelity
+     * on real payloads, not an allocator-exact measurement — which is why the
+     * constant carries margin alongside it instead of pretending to precision,
+     * and why exceeding it only declines the cache write (the parsed array is
+     * still returned to the caller unchanged).
+     *
+     * @param array<mixed, mixed> $data Decoded JSON document (object-shaped at
+     *     the call site; recursion reaches nested lists and objects alike).
+     *
+     * @return int Estimated retained bytes for the structure.
+     */
+    private static function estimateRetainedBytes(array $data): int
+    {
+        // Base allocation of the hash table backing this level.
+        $bytes = 64;
+
+        foreach ($data as $key => $value) {
+            // Key text plus its zval/Bucket share.
+            $bytes += strlen((string) $key) + 32;
+
+            if (is_array($value)) {
+                $bytes += self::estimateRetainedBytes($value);
+                continue;
+            }
+
+            // String leaves carry their content; int/float/bool/null zvals
+            // cost the fixed slot regardless of the encoded text.
+            $bytes += is_string($value) ? strlen($value) : 8;
+        }
+
+        return $bytes;
     }
 
     /**

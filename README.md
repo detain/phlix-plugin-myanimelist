@@ -208,8 +208,16 @@ Like the adapter-routed bridge calls, it honors the PG-171 disable latch: after
   hits are still served). Run the server with coroutine hooks enabled or
   disable this plugin
 - **Caching**: decoded 2xx bodies are cached per URL for 1h (TTL) with the
-  cache capped at 512 entries (oldest evicted); the cache is also dropped on
-  disable, so bodies fetched under a rotated `client_id` are not replayed
+  cache capped at 512 entries (least-recently-**used** evicted — a fresh read
+  renews the entry). Each entry is also bounded by a 256 KiB retained-decoded
+  estimate: a decoded PHP array weighs roughly 2–5x its wire bytes, so a
+  raw-body-only cap let one response park far more than the cache's nominal
+  footprint — an over-cap decoded structure is served once but never
+  retained (logged "response served, not cached"). A 404 additionally earns a 60-second negative
+  cache tombstone, so a permanently dead id stops re-costing a live request
+  and a rate-limiter slot on every metadata pass forever; both maps are
+  dropped on disable, so bodies fetched under a rotated `client_id` are not
+  replayed
 
 See the [MAL API v2 reference](https://myanimelist.net/apiconfig/references/api/v2) for full details.
 

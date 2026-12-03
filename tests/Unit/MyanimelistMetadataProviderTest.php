@@ -3277,4 +3277,373 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         $this->assertGreaterThanOrEqual(0.5, $elapsedMs);
     }
+
+    // -------------------------------------------------------------------------
+    // S-myanimelist-04 (findings phlix-myanimelist-004 / -023 / -024):
+    // per-entry retained-size cap, 404 negative cache, LRU usage eviction
+    // -------------------------------------------------------------------------
+
+    /**
+     * Driver exposing the REAL protected httpGetJson leg to this file — the
+     * shape already established by MyanimelistTransportTest/
+     * MyanimelistCoroutineRegimeTest, re-declared locally so this file stays
+     * self-contained.
+     */
+    private function makeHttpDriver(): MyanimelistMetadataProvider
+    {
+        return new class (['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            public function httpGetJson(string $url): ?array
+            {
+                return parent::httpGetJson($url);
+            }
+        };
+    }
+
+    /**
+     * Hermetic transport harness: scriptable fake client (reflection-injected
+     * into the parent's private httpClient), a fake monotonic clock the caller
+     * advances on demand, regime probe pinned active, and a recording logger.
+     * The success callback fires synchronously so no event loop is needed;
+     * the no-op timerSleep/waitTick seams keep enforceRateLimit()'s
+     * reserve-before-yield from costing wall time.
+     *
+     * @param \Closure(int): \Workerman\Http\Response $responder
+     *
+     * @return array{0: MyanimelistMetadataProvider, 1: object{public int $requests}, 2: object{public list<array{0: string, 1: string}> $records}, 3: \Closure(float): void}
+     */
+    private function makeTransportHarness(\Closure $responder): array
+    {
+        $provider = $this->makeHttpDriver();
+
+        $provider->setTimerSleepForTest(static function (float $seconds): void {
+        });
+        $provider->setWaitTickForTest(static function (): void {
+        });
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
+
+        $now = 1000.0;
+        $provider->setClockForTest(static function () use (&$now): float {
+            return $now;
+        });
+
+        $client = new class ($responder) extends \Workerman\Http\Client {
+            public int $requests = 0;
+
+            private \Closure $responder;
+
+            public function __construct(\Closure $responder)
+            {
+                // Deliberately skip parent::__construct(): the real ctor
+                // builds a ConnectionPool + coroutine Channel.
+                $this->responder = $responder;
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->requests++;
+                ($options['success'])(($this->responder)($this->requests));
+
+                return null;
+            }
+        };
+
+        $httpClient = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($provider, $client);
+
+        $logger = new class () extends \Psr\Log\AbstractLogger {
+            /** @var list<array{0: string, 1: string}> */
+            public array $records = [];
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                $this->records[] = [(string) $level, (string) $message];
+            }
+        };
+        $provider->setLogger($logger);
+
+        $advance = static function (float $seconds) use (&$now): void {
+            $now += $seconds;
+        };
+
+        return [$provider, $client, $logger, $advance];
+    }
+
+    /**
+     * Estimate retained bytes via the private static the source uses — the
+     * (c) weight math below needs the numbers, the behavioural teeth stay in
+     * the accept/refuse outcomes themselves.
+     *
+     * @param array<mixed, mixed> $data
+     */
+    private function estimateRetained(array $data): int
+    {
+        $method = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getMethod('estimateRetainedBytes');
+        $method->setAccessible(true);
+
+        return $method->invoke(null, $data);
+    }
+
+    /**
+     * Read a private provider property through the PARENT class — the
+     * harness drivers are anonymous subclasses, and ReflectionClass built
+     * from the instance cannot see private parent declarations.
+     */
+    private function readDriverProperty(MyanimelistMetadataProvider $provider, string $property): mixed
+    {
+        $prop = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getProperty($property);
+        $prop->setAccessible(true);
+
+        return $prop->getValue($provider);
+    }
+
+    /**
+     * phlix-myanimelist-004: the raw-body cap alone cannot keep one 2xx from
+     * parking hundreds of KiB — the cached value is the DECODED structure.
+     * This payload is ~126 KB on the wire (far under MAX_RESPONSE_BYTES and
+     * even under the 256 KiB decoded bound as raw text) yet its retained
+     * estimate exceeds that bound — conviction that the residency measure
+     * runs on the retained structure, not the transfer. The old code cached
+     * it; the new law serves it once and never parks it.
+     */
+    public function test_decoded_entry_over_the_retained_size_cap_is_served_once_but_never_cached(): void
+    {
+        $rows = [];
+        for ($i = 0; $i < 6000; $i++) {
+            $rows['f' . $i] = '0123456789';
+        }
+        $body = json_encode($rows);
+        $this->assertIsString($body);
+
+        // Discriminator pin: raw wire bytes sit under BOTH caps; only the
+        // retained-structure measurement can decline the cache here.
+        $this->assertLessThan(256 * 1024, strlen($body));
+
+        [$provider, $client, $logger] = $this->makeTransportHarness(
+            static fn (int $n): \Workerman\Http\Response => new \Workerman\Http\Response(200, [], $body)
+        );
+
+        $url = 'https://api.myanimelist.net/v2/anime/1?fields=id';
+
+        $result = $provider->httpGetJson($url);
+        $this->assertIsArray(
+            $result,
+            'an over-cap entry is still a valid response — the cap polices residency, not validity'
+        );
+        $this->assertSame($rows, $result);
+        $this->assertSame(1, $client->requests);
+        $this->assertSame([], $this->readDriverProperty($provider, 'cache'), 'the over-cap entry must never enter the cache');
+
+        // A repeat call refetches: uncached is exactly what served-once means.
+        $this->assertIsArray($provider->httpGetJson($url));
+        $this->assertSame(2, $client->requests, 'an uncached over-cap URL must not answer from memory');
+
+        $warnings = array_values(array_filter($logger->records, static fn (array $r): bool => $r[0] === 'warning'));
+        $this->assertCount(2, $warnings, 'each over-cap response discloses exactly once (two responses here)');
+        foreach ($warnings as $record) {
+            $this->assertStringContainsString('per-entry cache cap', $record[1]);
+            $this->assertStringContainsString('response served, not cached', $record[1]);
+        }
+    }
+
+    /**
+     * phlix-myanimelist-004 positive control: a realistic MAL detail payload
+     * sits far under the per-entry bound and caches exactly as before — the
+     * residency cap never bites real traffic, only bloated structures.
+     */
+    public function test_legitimate_detail_payload_is_cached_under_the_decoded_cap(): void
+    {
+        $body = '{"id":21,"title":"One Piece","main_picture":{"large":"https://cdn.myanimelist.net/images/anime/21/large.jpg","medium":"https://cdn.myanimelist.net/images/anime/21/medium.jpg"},'
+            . '"alternative_titles":{"en":"One Piece"},"synopsis":"' . str_repeat('A pirate adventure. ', 20) . '","mean":8.71,"num_scoring_users":250000,'
+            . '"genres":[{"id":1,"name":"Action"},{"id":2,"name":"Adventure"},{"id":10,"name":"Comedy"},{"id":22,"name":"Fantasy"}],'
+            . '"num_episodes":1100,"media_type":"tv","status":"currently_airing","studios":[{"id":18,"name":"Toei Animation"}],'
+            . '"average_episode_duration":1440,"rating":"pg_13","pictures":[{"medium":"https://cdn.myanimelist.net/images/anime/21/p1.jpg","large":"https://cdn.myanimelist.net/images/anime/21/p1l.jpg"}]}';
+
+        [$provider, $client] = $this->makeTransportHarness(
+            static fn (int $n): \Workerman\Http\Response => new \Workerman\Http\Response(200, [], $body)
+        );
+
+        $url = 'https://api.myanimelist.net/v2/anime/21?fields=id,title';
+
+        $result = $provider->httpGetJson($url);
+        $this->assertIsArray($result);
+
+        $cache = $this->readDriverProperty($provider, 'cache');
+        $this->assertCount(1, $cache, 'the legit fixture must be cached');
+        $this->assertArrayHasKey(md5($url), $cache);
+
+        // The fixture's own retained weight: under the per-entry cap (the
+        // refusal never bites real payloads) and small enough to anchor the
+        // 512x budget arithmetic below.
+        $estimate = $this->estimateRetained($result);
+        $this->assertLessThan(256 * 1024, $estimate);
+        $this->assertLessThan(16 * 1024, $estimate, 'the reference fixture keeps the 8 MiB budget proof honest');
+
+        // A repeat call is served from memory untouched by the new legs.
+        $again = $provider->httpGetJson($url);
+        $this->assertSame($result, $again);
+        $this->assertSame(1, $client->requests);
+    }
+
+    /**
+     * phlix-myanimelist-004 verify step: a FULL 512-entry cache of realistic
+     * fixture-shaped payloads must fit the nominal 8 MiB intent — previously
+     * unbounded per entry (raw cap x 2-5x decode amplification x 512). The
+     * new hard worst case is 512 x CACHE_MAX_ENTRY_DECODED_BYTES = 128 MiB,
+     * documented in the constant's docblock as an explicit ceiling.
+     */
+    public function test_full_cache_of_realistic_payloads_fits_the_nominal_size_intent(): void
+    {
+        $synopsis = str_repeat('A compact realistic synopsis. ', 15);
+
+        [$provider] = $this->makeTransportHarness(
+            static function (int $n) use ($synopsis): \Workerman\Http\Response {
+                $body = '{"id":' . $n . ',"title":"Anime ' . $n . '","main_picture":{"large":"https://cdn.myanimelist.net/images/anime/' . $n . '/large.jpg","medium":"https://cdn.myanimelist.net/images/anime/' . $n . '/medium.jpg"},'
+                    . '"synopsis":"' . $synopsis . '","mean":7.5,'
+                    . '"genres":[{"id":1,"name":"Action"},{"id":2,"name":"Adventure"}],"studios":[{"id":18,"name":"Studio"}],'
+                    . '"pictures":[{"medium":"https://cdn.myanimelist.net/images/anime/' . $n . '/p1.jpg","large":"https://cdn.myanimelist.net/images/anime/' . $n . '/p1l.jpg"}]}';
+
+                return new \Workerman\Http\Response(200, [], $body);
+            }
+        );
+
+        for ($i = 1; $i <= 512; $i++) {
+            $this->assertIsArray($provider->httpGetJson('https://api.myanimelist.net/v2/anime/' . $i . '?fields=id'));
+        }
+
+        $cache = $this->readDriverProperty($provider, 'cache');
+        $this->assertCount(512, $cache);
+
+        $total = 0;
+        foreach ($cache as $entry) {
+            $total += $this->estimateRetained($entry[0]);
+        }
+
+        $this->assertLessThanOrEqual(8 * 1024 * 1024, $total, 'the realistic 512-entry working set stays inside the nominal 8 MiB intent');
+    }
+
+    /**
+     * phlix-myanimelist-023: one 404 parks a short tombstone. Within the
+     * window the dead URL answers null at ZERO transport and ZERO rate
+     * budget, silently; after it the id gets another live attempt. Clearing
+     * on disable is pinned while the old window is still open — the only
+     * clock posture that distinguishes "cleared" from "survived".
+     */
+    public function test_404_tombstone_suppresses_refetch_until_it_ages_out_and_dies_on_disable(): void
+    {
+        [$provider, $client, $logger, $advance] = $this->makeTransportHarness(
+            static fn (int $n): \Workerman\Http\Response => new \Workerman\Http\Response(404, [], '{"error":"not_found"}')
+        );
+
+        $url = 'https://api.myanimelist.net/v2/anime/999999?fields=id';
+        $key = md5($url);
+
+        $this->assertNull($provider->httpGetJson($url));
+        $this->assertSame(1, $client->requests);
+
+        $negative = $this->readDriverProperty($provider, 'negativeCache');
+        $this->assertArrayHasKey($key, $negative, 'a 404 must park a tombstone');
+        $this->assertSame(1060.0, $negative[$key], 'expiry rides the same monotonic base: now(1000) + 60s TTL');
+
+        // Inside the window: zero transport, zero budget, zero log.
+        $advance(30.0);
+        $this->assertNull($provider->httpGetJson($url));
+        $this->assertSame(1, $client->requests, 'a fresh tombstone must consume no transport slot');
+
+        // Past the window: another live attempt, tombstone renewed off the
+        // fresh clock reading.
+        $advance(31.0);
+        $this->assertNull($provider->httpGetJson($url));
+        $this->assertSame(2, $client->requests);
+        $negative = $this->readDriverProperty($provider, 'negativeCache');
+        $this->assertSame(1121.0, $negative[$key], 'the refetched 404 renews the tombstone (now(1061) + 60s)');
+
+        // Tombstone hits are silent: the only 404 traces are the two real
+        // responses' debug lines.
+        $traces = array_values(array_filter($logger->records, static fn (array $r): bool => str_contains($r[1], 'HTTP 404')));
+        $this->assertCount(2, $traces, 'the cache answer logs nothing; the real 404 logs once each');
+
+        // Disable drops tombstones with the positive cache…
+        $provider->onDisable();
+        $this->assertSame([], $this->readDriverProperty($provider, 'negativeCache'));
+
+        // …and the clearing is LOAD-BEARING: re-arm transport as a re-enable
+        // would (onDisable nulls the pooled client, phlix-myanimelist-027),
+        // at a clock still INSIDE the old 1121 window. Had the tombstone
+        // survived, this lookup would stay suppressed with zero requests.
+        $prop = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getProperty('httpClient');
+        $prop->setAccessible(true);
+        $prop->setValue($provider, $client);
+
+        $this->assertNull($provider->httpGetJson($url));
+        $this->assertSame(3, $client->requests, 'a cleared tombstone must not keep suppressing lookups inside its old window');
+    }
+
+    /**
+     * phlix-myanimelist-023 scope law: ONLY 404 parks a tombstone. 429/503
+     * already pace themselves through Retry-After back-off, and 401/403 stay
+     * unbudgeted so an auth repair takes effect immediately — consecutive
+     * lookups under each reach transport every time.
+     */
+    public function test_only_404_parks_a_tombstone_other_statuses_keep_refetching(): void
+    {
+        foreach ([401, 403, 429, 500, 503] as $status) {
+            [$provider, $client] = $this->makeTransportHarness(
+                static fn (int $n): \Workerman\Http\Response => new \Workerman\Http\Response($status, [], '{"error":"e"}')
+            );
+
+            $url = 'https://api.myanimelist.net/v2/anime/5?fields=id&x=' . $status;
+
+            $this->assertNull($provider->httpGetJson($url));
+            $this->assertNull($provider->httpGetJson($url), "HTTP $status must not park a tombstone");
+            $this->assertSame(2, $client->requests, "HTTP $status must reach transport again immediately");
+            $this->assertSame([], $this->readDriverProperty($provider, 'negativeCache'));
+        }
+    }
+
+    /**
+     * phlix-myanimelist-024: eviction order tracks USE, not insertion. Seed a
+     * full 512-entry map (constant clock, every entry fresh), READ the front
+     * entry — the LRU touch must move it to the back — then write entry 513.
+     * The victim must now be seed-1 (least-recently-used), while the just-read
+     * seed-0 survives. The old FIFO evicted seed-0 even though it had just
+     * been served.
+     */
+    public function test_cache_eviction_follows_usage_order_not_insertion_order(): void
+    {
+        [$provider, $client] = $this->makeTransportHarness(
+            static fn (int $n): \Workerman\Http\Response => new \Workerman\Http\Response(200, [], '{"id":5000,"title":"Entry Five Thousand"}')
+        );
+
+        $keys = [];
+        $seed = [];
+        for ($i = 0; $i < 512; $i++) {
+            $url = 'https://api.myanimelist.net/v2/anime/' . $i . '?fields=id';
+            $keys[$i] = md5($url);
+            $seed[$keys[$i]] = [['seed' => $i], 1000.0];
+        }
+
+        $cacheProp = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getProperty('cache');
+        $cacheProp->setAccessible(true);
+        $cacheProp->setValue($provider, $seed);
+
+        // Fresh cache hit serves from memory AND touches the entry.
+        $this->assertSame(['seed' => 0], $provider->httpGetJson('https://api.myanimelist.net/v2/anime/0?fields=id'));
+        $this->assertSame(0, $client->requests, 'a fresh cache hit must not consume transport');
+
+        // 513th write (id 5000: deliberately OUTSIDE the seeded 0..511 key
+        // space, so this is a genuine cache miss reaching transport) evicts
+        // the LEAST-RECENTLY-USED entry — seed-1 — not the just-read seed-0
+        // that insertion order would have named.
+        $this->assertIsArray($provider->httpGetJson('https://api.myanimelist.net/v2/anime/5000?fields=id'));
+        $this->assertSame(1, $client->requests, 'the eviction test depends on a real 513th WRITE happening');
+
+        $cache = $cacheProp->getValue($provider);
+        $this->assertCount(512, $cache);
+        $this->assertArrayNotHasKey($keys[1], $cache, 'the least-recently-used entry is the eviction victim');
+        $this->assertArrayHasKey($keys[0], $cache, 'a just-read entry survives the next eviction (LRU, not FIFO)');
+        $this->assertArrayHasKey($keys[511], $cache);
+        $this->assertArrayHasKey(md5('https://api.myanimelist.net/v2/anime/5000?fields=id'), $cache);
+        $this->assertSame($keys[2], array_key_first($cache), 'usage order: seed-0 moved to the back, seed-2 now leads');
+    }
 }

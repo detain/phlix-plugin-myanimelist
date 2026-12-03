@@ -47,6 +47,19 @@ rate-limit pauses additionally rely on the **Swoole coroutine runtime hooks**
 worker; unhooked, both are real blocking calls — see *Coroutine regime gate*
 under MAL API Notes.
 
+Separately from the require set, the host **capability** to consult plugin
+metadata sources needs a Phlix server built **after the `v1.2.3` tag**.
+`plugin.json` declares `phlix_min_server_version: "1.2.0"`; that floor covers
+the install / configure / enable mechanics only. The host code that consults
+and consumes plugin sources landed on `phlix-server` master after the newest
+v1.2.x tag, and every host build through v1.2.3 self-reports version `1.2.3`
+(its published version constant is frozen there), so no manifest floor can
+separate the two eras — raising the declared value is an open owner decision.
+On a 1.2.0–1.2.3 tagged host an installed, configured, enabled plugin nothing
+errors and nothing logs — items simply never receive MAL-sourced metadata,
+because no code in those builds consults it. On a post-v1.2.3 build enabling
+is still not enough: see *After enabling*.
+
 ## Install
 
 The plugin is unsigned by design. Install via the Phlix admin UI:
@@ -85,6 +98,51 @@ credential walkthrough is *Getting a MyAnimeList Client ID* under Install.
 The plugin validates `client_id` when it is constructed: enabling it with a
 blank or missing Client ID throws immediately at that boundary instead of
 storing the credential and failing later on every request.
+
+## After enabling
+
+**Enabling the plugin does not, by itself, change any lookup.** `onEnable`
+registers the provider with the host MetadataManager under the source name
+`myanimelist`, answering for the media types **`series`** and **`movie`** —
+anime titles live in libraries as ordinary `series`/`movie` items; `anime`
+is only a library/scanner label, never an item type.
+
+Whether the host then consults the plugin is decided by the
+`metadata.provider_priority` setting: an ordered list of source names per
+media type. **The shipped default excludes `myanimelist` — the `movie` and
+`series` lists are both `["tmdb", "imdb"]`.** The default `anime` list does
+name `myanimelist`, but because no media item ever has the `anime` type,
+that list is never consulted. So on a stock server an enabled, correctly
+configured MAL plugin stays silent: no requests, no errors, no
+MAL-sourced fields.
+
+To have the plugin consulted, an admin adds its name to the lists items
+actually use:
+
+1. In the Phlix admin UI, open **Settings → Metadata** — the
+   `metadata.provider_priority` control (*Metadata provider priority*).
+2. Add `"myanimelist"` to the `movie` and/or `series` list. List position is
+   consultation order: the resolver walks each list top-to-bottom and takes
+   the first non-empty value per field, so placing the name before `tmdb`
+   prefers MAL, while appending it last uses MAL as a fallback for fields
+   TMDb/IMDb leave empty (the common anime case).
+3. Save. An override **replaces** the default list of every type it names
+   outright (types it does not name keep their defaults), and the priority
+   map is resolved once per worker — changes take effect after a server
+   restart.
+
+Minimal override (MAL consulted after the defaults, both types):
+
+```json
+{
+  "movie":  ["tmdb", "imdb", "myanimelist"],
+  "series": ["tmdb", "imdb", "myanimelist"]
+}
+```
+
+Consultation is additionally gated by the server build's capability: even on
+the priority list, the plugin answers nothing on tagged 1.2.x hosts — see the
+*Phlix server (capability)* note under Runtime requires.
 
 ## How It Works
 

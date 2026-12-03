@@ -43,6 +43,12 @@ use Workerman\Timer;
  *   fail-fast — a single warning, every MAL lookup short-circuits to
  *   no-result instead of burning the request deadline or sleeping up to the
  *   back-off cap on the worker's own thread
+ * - Native coroutine await (phlix-myanimelist-025): when the regime probe
+ *   reports hooks active AND the calling context is a native coroutine,
+ *   requestAndWait() hands the client no success/error callbacks and
+ *   consumes its direct Response return — the vendor's own suspend/resume
+ *   leg with zero poll ticks; every other topology keeps the callback+poll
+ *   fallback the host CLAUDE.md sanctions
  * - In-memory response caching — identical URLs are served from memory while
  *   fresh (1-hour TTL) and the cache is capped (512 entries, oldest evicted),
  *   so a resident worker's view of MAL cannot freeze at a stale snapshot
@@ -534,6 +540,25 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private \Closure $coroutineHooksProbe;
 
     /**
+     * Per-call probe for a NATIVE coroutine context — the condition the
+     * vendored HTTP client itself checks before taking its direct-return
+     * suspend/resume branch (`!isset($options['success']) &&
+     * Coroutine::isCoroutine()` in vendor Client::request()).
+     *
+     * Distinct from {@see $coroutineHooksProbe}: hook FLAGS say blocking
+     * calls yield to the loop; the CONTEXT says THIS call can actually be
+     * suspended and resumed. Both must hold before the native await can
+     * replace the poll loop — handing a callback-less request to a client
+     * that is NOT in a coroutine would let the response land nowhere
+     * (phlix-myanimelist-025). Defaults to
+     * {@see detectNativeCoroutine()}; injectable so tests drive both
+     * topologies on the CLI, no Swoole needed.
+     *
+     * @var \Closure(): bool
+     */
+    private \Closure $coroutineContextProbe;
+
+    /**
      * Memo for {@see coroutineHooksActive()} — null until first evaluated.
      * The regime is boot-pinned server-side (hooks are installed before any
      * lookup can run), so it is measured once and never re-polled.
@@ -640,6 +665,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             usleep((int) (self::WAIT_INTERVAL_SEC * 1_000_000));
         };
         $this->coroutineHooksProbe = static fn (): bool => self::detectCoroutineHooks();
+        $this->coroutineContextProbe = static fn (): bool => self::detectNativeCoroutine();
     }
 
     /**
@@ -705,6 +731,23 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->coroutineHooksProbe = $probe;
         $this->coroutineHooksActiveMemo = null;
+    }
+
+    /**
+     * Visible test seam for the native-coroutine-context probe
+     * (phlix-myanimelist-025) — NOT plugin API.
+     *
+     * Unlike the regime probe this is deliberately NOT memoized: coroutine
+     * context is a per-call property (timer callbacks and boot legs share a
+     * resident worker with request coroutines), and the vendored client
+     * re-evaluates its own gate on every request — the mirror must match
+     * that cadence or it could promise an await the client will not perform.
+     *
+     * @param \Closure(): bool $probe
+     */
+    public function setCoroutineContextProbeForTest(\Closure $probe): void
+    {
+        $this->coroutineContextProbe = $probe;
     }
 
     /**
@@ -1199,13 +1242,16 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * real data — it returns null. A 429/503 additionally records a back-off
      * from the `Retry-After` header so the next call waits before retrying.
      *
-     * Uses the canonical non-blocking `workerman/http-client` cooperative-wait
-     * pattern (a `$state` array + a `while (!$state['done'] ...)` loop; see
-     * phlix-server/CLAUDE.md). The request is issued with `success`/`error`
-     * callbacks and the loop yields to the event loop until one of them fires,
-     * so the decoded body is returned to THIS caller on THIS call — no Fibers,
-     * no reliance on a suspend return value, no "populate on the next call"
-     * cache side-effect.
+     * Waits through {@see requestAndWait()}: on the native-await leg (hooks
+     * active and the calling context is a coroutine) the vendor's own
+     * suspend/resume branch returns the Response directly with zero poll
+     * ticks (phlix-myanimelist-025); every other topology takes the
+     * canonical non-blocking cooperative-wait fallback (a `$state` array + a
+     * `while (!$state['done'] ...)` loop; see phlix-server/CLAUDE.md), where
+     * the request is issued with `success`/`error` callbacks and the loop
+     * yields to the event loop until one of them fires. Either leg returns
+     * the decoded body to THIS caller on THIS call — no "populate on the next
+     * call" cache side-effect.
      *
      * Order of legs: fresh cache hit → fresh 404 tombstone → coroutine-regime
      * gate ({@see coroutineHooksActive()}) → single-flight join / flight
@@ -1444,19 +1490,57 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
 
     /**
-     * Issue an async HTTP GET and cooperatively wait for the response.
+     * Default context probe: whether the CURRENT call sits inside a native
+     * coroutine the vendored HTTP client can suspend and resume —
+     * `Workerman\Coroutine::isCoroutine()` (phlix-myanimelist-025).
      *
-     * This is the canonical CLAUDE.md pattern: the async client is handed
-     * `success`/`error` callbacks that flip a shared `$state` flag, and the
-     * calling context spins a short poll loop that yields to the event loop
-     * (never a blocking `sleep()`) until the flag is set or the timeout
-     * budget is exhausted. The resolved {@see Response} (or null on
-     * transport error / timeout) is returned directly to the caller.
+     * Every failure mode — package absent, driver never initialized, any
+     * throw from the driver gate — reports false, which keeps the
+     * callback+poll fallback. The probe can only ever SELECT the native
+     * leg, never break the wait.
+     */
+    private static function detectNativeCoroutine(): bool
+    {
+        $coroutineClass = implode('\\', ['Workerman', 'Coroutine']);
+        if (!class_exists($coroutineClass)) {
+            return false;
+        }
+
+        try {
+            return $coroutineClass::isCoroutine() === true;
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * Issue an async HTTP GET and wait for the response.
      *
-     * The yields are HOOK-CONDITIONAL: without Swoole runtime hooks the tick
-     * is a real blocking usleep (phlix-myanimelist-001). This method's only
-     * call path is {@see httpGetJson()}, whose regime gate refuses unhooked
-     * workers before reaching here (hermetic doubles may replace the tick).
+     * TWO WAIT TOPOLOGIES, selected per call (phlix-myanimelist-025):
+     *
+     * 1. NATIVE AWAIT — when the regime probe reports Swoole runtime hooks
+     *    active AND the context probe confirms this call runs inside a
+     *    native coroutine, the client is handed the request options with NO
+     *    `success`/`error` callbacks. That is precisely the condition under
+     *    which the vendored `Client::request()` takes its coroutine branch:
+     *    it suspends the current coroutine, resumes it when the response
+     *    (or a transport throw) arrives, and RETURNS the {@see Response}
+     *    directly. The wait is the event loop's own — zero tick-seam calls
+     *    — and its in-flight bound is the pool-level `timeout` the client
+     *    constructor carries (see {@see getHttpClient()}), the same sweep
+     *    that already bounds fallback requests whose callbacks arrive late.
+     * 2. CALLBACK+POLL FALLBACK — every other topology (hermetic doubles,
+     *    hooked contexts the context probe declines): the canonical
+     *    CLAUDE.md pattern the transport has always used — `success`/`error`
+     *    callbacks flip a shared `$state` flag and a monotonic-clock
+     *    deadline loop yields via the tick seam until one fires or the
+     *    budget is exhausted, so a lost callback can never wedge the caller.
+     *
+     * The real lookup path reaches either topology only past the regime
+     * gate in {@see httpGetJson()}, which refuses unhooked workers outright
+     * (phlix-myanimelist-001); a hooked worker calling OUTSIDE a native
+     * coroutine takes the fallback, whose hook-yielded tick is the poll
+     * pattern the host CLAUDE.md sanctions.
      *
      * @param string $url Full URL to request.
      *
@@ -1481,7 +1565,8 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             // DECLARATIVE ONLY — the vendored Request never reads a per-request
             // `timeout`; ConnectionPool's sweep enforces the pool-level copy
             // (constructor option), and requestAndWait()'s monotonic-clock
-            // deadline bounds the wait. The same constant names all three (see its
+            // deadline bounds the fallback wait — the same pool sweep is what
+            // bounds the native await. The same constant names all three (see its
             // docblock); keeping it here documents intent at the call site.
             'timeout' => self::HTTP_TIMEOUT_SEC,
             // Redirects are REFUSED outright: the vendored client (v3.1.3)
@@ -1499,6 +1584,35 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         // toggle is honored once, at the client/pool layer, by
         // {@see getHttpClient()} — the only place the vendored
         // ConnectionPool::create() actually consults (its `context` option).
+
+        // Native await (phlix-myanimelist-025): the vendor takes its
+        // direct-return coroutine branch precisely when NO `success` option
+        // is set and the calling context IS a coroutine — so both probes are
+        // consulted before the callbacks below are attached. A throw is the
+        // coroutine branch's error surface (vendor Client::request()
+        // re-throws after resume); a non-Response return is the belt for a
+        // vendor that declined to await despite the probes: no callback was
+        // attached, so THIS call answers no-result and the next lookup
+        // re-fetches rather than waiting on a response that lands nowhere.
+        if ($this->coroutineHooksActive() && ($this->coroutineContextProbe)()) {
+            try {
+                $result = $this->getHttpClient()->request($url, $options);
+            } catch (\Throwable $e) {
+                $this->logger?->debug(
+                    'MAL API transport error: ' . $this->scrubForLog($e->getMessage())
+                );
+
+                return null;
+            }
+
+            if (!$result instanceof Response) {
+                $this->logger?->debug('MAL API native await resolved without a Response');
+
+                return null;
+            }
+
+            return $result;
+        }
 
         /** @var array{done: bool, response: Response|null, error: \Throwable|null} $state */
         $state = ['done' => false, 'response' => null, 'error' => null];

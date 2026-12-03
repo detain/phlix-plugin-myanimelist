@@ -14,6 +14,7 @@ namespace Phlix\Myanimelist\Tests\Unit;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Phlix\Myanimelist\MyanimelistMetadataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\AbstractLogger;
 use Workerman\Http\Client;
 use Workerman\Http\Response;
 
@@ -1962,5 +1963,249 @@ final class MyanimelistTransportTest extends TestCase
         $this->assertSame('Cowboy Bebop', $result[0]['title']);
         $this->assertSame('In the year 2071...', $result[0]['overview'], 'the details hop must have enriched the merged result');
         $this->assertSame($result, $second->getReturn(), 'the follower search must receive the leader flight\'s answer unchanged');
+    }
+
+    /**
+     * phlix-myanimelist-025: on the hook-able regime WITH a native-coroutine
+     * calling context, requestAndWait() must take the vendor's own
+     * direct-return suspend leg — a callback-LESS request handed to the
+     * client, its Response consumed from the return value, and ZERO poll
+     * ticks. The fake below plays the vendor's coroutine branch: it records
+     * the options and returns the Response directly instead of firing a
+     * callback.
+     */
+    public function test_native_await_leg_returns_the_direct_response_with_zero_poll_ticks(): void
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $observed = new \stdClass();
+        $observed->options = null;
+
+        $fakeClient = new class ($observed) extends Client {
+            public function __construct(private \stdClass $observed)
+            {
+                // Deliberately skip parent::__construct(): the real ctor builds
+                // a ConnectionPool + coroutine Channel that need a running loop.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->observed->options = $options;
+
+                return new Response(200, [], '{"id":1,"title":"Cowboy Bebop","mean":8.75}');
+            }
+        };
+
+        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($provider, $fakeClient);
+
+        $ticks = 0;
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
+        $provider->setCoroutineContextProbeForTest(static fn (): bool => true);
+        $provider->setTimerSleepForTest(static function (float $seconds): void {
+        });
+        $provider->setWaitTickForTest(static function () use (&$ticks): void {
+            $ticks++;
+        });
+
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
+
+        $this->assertIsArray($result);
+        $this->assertSame(1, $result['id'], 'the awaited Response must serve THIS caller on THIS call');
+        $this->assertSame(0, $ticks, 'the native await must consume zero poll ticks (phlix-myanimelist-025 acceptance)');
+        $this->assertIsArray($observed->options);
+        $this->assertArrayNotHasKey('success', $observed->options, 'a `success` option would steer the vendor off its coroutine branch into the callback leg');
+        $this->assertArrayNotHasKey('error', $observed->options);
+
+        // The guard options survive on the new leg: Client-ID attribution,
+        // honest User-Agent, refused redirects, and no fake TLS knob the
+        // vendor ignores (belt mirroring the fallback-leg guard tests).
+        $this->assertSame('test-id', $observed->options['headers']['X-MAL-CLIENT-ID']);
+        $this->assertArrayHasKey('User-Agent', $observed->options['headers']);
+        $this->assertSame(['max' => 0], $observed->options['allow_redirects']);
+        $this->assertArrayNotHasKey('verify_ssl', $observed->options);
+    }
+
+    /**
+     * phlix-myanimelist-025: the vendor's coroutine branch surfaces transport
+     * failure by THROWING after resume (vendor Client::request() re-throws
+     * the captured exception) — the await leg must convert that into the same
+     * no-result answer the fallback gives, log the scrubbed reason, and never
+     * fall into the poll loop.
+     */
+    public function test_native_await_transport_throw_answers_no_result_and_logs(): void
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $fakeClient = new class extends Client {
+            public function __construct()
+            {
+                // Deliberately skip parent::__construct(): the real ctor builds
+                // a ConnectionPool + coroutine Channel that need a running loop.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                throw new \RuntimeException('connect failed for ' . $url);
+            }
+        };
+
+        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($provider, $fakeClient);
+
+        $ticks = 0;
+        $logger = new class extends AbstractLogger {
+            /** @var array<int, string> */
+            public array $rows = [];
+
+            public function log($level, \Stringable|string $message, array $context = []): void
+            {
+                $this->rows[] = (string) $message;
+            }
+        };
+        $provider->setLogger($logger);
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
+        $provider->setCoroutineContextProbeForTest(static fn (): bool => true);
+        $provider->setTimerSleepForTest(static function (float $seconds): void {
+        });
+        $provider->setWaitTickForTest(static function () use (&$ticks): void {
+            $ticks++;
+        });
+
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'), 'a transport throw on the awaited leg answers no-result like every other failure');
+        $this->assertSame(0, $ticks, 'the throw leg returns from the await branch — it must never reach the poll loop');
+        $this->assertNotEmpty(array_filter(
+            $logger->rows,
+            static fn (string $row): bool => str_starts_with($row, 'MAL API transport error:')
+        ), 'the scrubbed transport reason must be logged for operators');
+    }
+
+    /**
+     * phlix-myanimelist-025 belt: if the probes said "await" but the client
+     * returned something other than a Response (a vendor whose branch
+     * diverged from its documented shape), the caller answered no-result on
+     * THIS call rather than waiting on a response that lands nowhere — no
+     * callback was attached, so a silent drop must not become a wedge.
+     */
+    public function test_native_await_non_response_return_answers_no_result_without_polling(): void
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $observed = new \stdClass();
+        $observed->requests = 0;
+
+        $fakeClient = new class ($observed) extends Client {
+            public function __construct(private \stdClass $observed)
+            {
+                // Deliberately skip parent::__construct(): the real ctor builds
+                // a ConnectionPool + coroutine Channel that need a running loop.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->observed->requests++;
+
+                return null;
+            }
+        };
+
+        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($provider, $fakeClient);
+
+        $ticks = 0;
+        $logger = new class extends AbstractLogger {
+            /** @var array<int, string> */
+            public array $rows = [];
+
+            public function log($level, \Stringable|string $message, array $context = []): void
+            {
+                $this->rows[] = (string) $message;
+            }
+        };
+        $provider->setLogger($logger);
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
+        $provider->setCoroutineContextProbeForTest(static fn (): bool => true);
+        $provider->setTimerSleepForTest(static function (float $seconds): void {
+        });
+        $provider->setWaitTickForTest(static function () use (&$ticks): void {
+            $ticks++;
+        });
+
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
+        $this->assertSame(1, $observed->requests, 'exactly one request issued — the belt fires once, not a retry storm');
+        $this->assertSame(0, $ticks, 'a divergent vendor return must not drop the caller into the poll loop');
+        $this->assertNotEmpty(array_filter(
+            $logger->rows,
+            static fn (string $row): bool => str_starts_with($row, 'MAL API native await resolved without a Response')
+        ));
+    }
+
+    /**
+     * phlix-myanimelist-025: a hooked worker calling OUTSIDE a native
+     * coroutine keeps the canonical callback+poll fallback byte-for-byte —
+     * the request IS issued with `success`/`error`, a deferred response
+     * surfaces through the tick seam, and the body still serves THIS caller.
+     * Proves the await branch is a conjunction, not a regime-only flip.
+     */
+    public function test_hooked_worker_without_coroutine_context_still_polls_the_fallback(): void
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $observed = new \stdClass();
+        $observed->requests = 0;
+        $observed->options = null;
+        $observed->pending = null;
+
+        $fakeClient = new class ($observed) extends Client {
+            public function __construct(private \stdClass $observed)
+            {
+                // Deliberately skip parent::__construct(): the real ctor builds
+                // a ConnectionPool + coroutine Channel that need a running loop.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->observed->requests++;
+                $this->observed->options = $options;
+                $this->observed->pending = $options;
+
+                return null;
+            }
+        };
+
+        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($provider, $fakeClient);
+
+        $ticks = 0;
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
+        $provider->setCoroutineContextProbeForTest(static fn (): bool => false);
+        $provider->setTimerSleepForTest(static function (float $seconds): void {
+        });
+        $provider->setWaitTickForTest(static function () use (&$ticks, $observed): void {
+            $ticks++;
+            if (is_array($observed->pending)) {
+                $options = $observed->pending;
+                $observed->pending = null;
+                ($options['success'])(new Response(200, [], '{"id":1,"title":"Cowboy Bebop","mean":8.75}'));
+            }
+        });
+
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
+
+        $this->assertIsArray($result);
+        $this->assertSame(1, $result['id']);
+        $this->assertSame(1, $observed->requests, 'the fallback still issues exactly one transport request');
+        $this->assertGreaterThanOrEqual(1, $ticks, 'the deferred response must have surfaced through the poll tick, not a direct return');
+        $this->assertIsArray($observed->options);
+        $this->assertArrayHasKey('success', $observed->options, 'outside a coroutine the request must carry its callbacks (phlix-myanimelist-001 fallback posture)');
+        $this->assertArrayHasKey('error', $observed->options);
     }
 }

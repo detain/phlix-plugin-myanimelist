@@ -378,9 +378,9 @@ final class MyanimelistTransportTest extends TestCase
         $provider->setTimerSleepForTest(static function (float $s): void {
         });
 
-        // Stepping wall clock: every tick advances injected "reality" by 2s,
-        // so the HTTP_TIMEOUT_SEC + 1 budget (11s) expires after a pinned,
-        // deterministic number of ticks — with ZERO real waiting.
+        // Stepping monotonic clock: every tick advances injected "reality"
+        // by 2s, so the HTTP_TIMEOUT_SEC + 1 budget (11s) expires after a
+        // pinned, deterministic number of ticks — with ZERO real waiting.
         $now = 0.0;
         $ticks = 0;
 
@@ -397,8 +397,8 @@ final class MyanimelistTransportTest extends TestCase
 
         // Should return null after timeout
         $this->assertNull($result);
-        // ceil(11 / 2) = 6 ticks: budget is wall-clock seconds, not tick counts.
-        $this->assertSame(6, $ticks, 'wait loop must stop exactly at the wall-clock deadline');
+        // ceil(11 / 2) = 6 ticks: budget is monotonic seconds, not tick counts.
+        $this->assertSame(6, $ticks, 'wait loop must stop exactly at the monotonic deadline');
     }
 
     /**
@@ -763,7 +763,7 @@ final class MyanimelistTransportTest extends TestCase
      *
      * This is the REAL-side pin for the connect-timeout and pool-read-timeout
      * config: the vendor ships 30s defaults for both, a triple of the plugin's
-     * 10s wall-clock deadline, so a black-holed endpoint would sit in SYN long
+     * 10s deadline, so a black-holed endpoint would sit in SYN long
      * after requestAndWait() had given up. A constructor regression (option
      * name drift, dropped key) lands this test red while the request-level
      * mirror — which the vendor never reads — stays silently inert.
@@ -1136,15 +1136,17 @@ final class MyanimelistTransportTest extends TestCase
         $provider = $this->makeProvider([
             'api.myanimelist.net' => new Response(200, [], '{"id":7,"title":"Fresh"}'),
         ]);
+        // Constant fake monotonic base; seed stamps share it, so every entry
+        // is exactly 0s old (freshness needs no wall clock — S-myanimelist-03).
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
         $cacheProp = $ref->getProperty('cache');
         $cacheProp->setAccessible(true);
 
-        $now = microtime(true);
         $seed = [];
         for ($i = 0; $i < 512; $i++) {
-            $seed['seed-' . $i] = [['seed' => $i], $now];
+            $seed['seed-' . $i] = [['seed' => $i], 1000.0];
         }
         $cacheProp->setValue($provider, $seed);
 
@@ -1368,6 +1370,9 @@ final class MyanimelistTransportTest extends TestCase
      * the date branch must record the DISTANCE from now to the named instant
      * (never the raw epoch timestamp), clamp into [0, MAX_RETRY_AFTER_SEC],
      * and fall back to the safe 1.0s default for past dates and garbage.
+     * S-myanimelist-03: the assertions run on an injected monotonic base of
+     * exactly 1000.0, so every expectation is an exact constant (or a tight
+     * window where the header's second-truncation leaves genuine slack).
      */
     public function test_retry_after_http_date_records_distance_to_named_instant(): void
     {
@@ -1376,14 +1381,18 @@ final class MyanimelistTransportTest extends TestCase
         $provider = $this->makeProvider([
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $when], '{}'),
         ]);
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
 
         $until = $this->retryAfterUntil($provider);
-        $now = microtime(true);
 
-        $this->assertGreaterThan($now + 80.0, $until, 'the ~90s distance must be honored');
-        $this->assertLessThan($now + 100.0, $until, 'never the raw epoch timestamp (that would be ~1.8e9)');
+        // The distance (epoch-to-epoch at parse, ~90s with sub-second and
+        // header-truncation slack) is bridged onto the monotonic base:
+        // 1000.0 + ~90. Pre-fix the epoch header minus the fake reading
+        // scored ~1.8e9, clamped to 300 -> exactly 1300.0, convicted here.
+        $this->assertGreaterThan(1087.5, $until, 'the ~90s distance must be honored');
+        $this->assertLessThan(1091.5, $until, 'never the raw epoch timestamp (that would be ~1.8e9)');
     }
 
     public function test_retry_after_http_date_in_the_past_uses_default_interval(): void
@@ -1393,14 +1402,15 @@ final class MyanimelistTransportTest extends TestCase
         $provider = $this->makeProvider([
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $when], '{}'),
         ]);
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $until = $this->retryAfterUntil($provider);
-        $now = microtime(true);
 
-        $this->assertGreaterThan($now, $until, 'the safe default back-off is still armed');
-        $this->assertLessThan($now + 5.0, $until, 'a released window must not park past the default');
+        // A released window clamps to 0 distance -> the safe default 1.0s
+        // back-off, armed on the monotonic base.
+        $this->assertSame(1001.0, $until, 'a past date must park exactly one default interval');
     }
 
     public function test_retry_after_http_date_far_future_is_clamped_to_the_cap(): void
@@ -1410,14 +1420,17 @@ final class MyanimelistTransportTest extends TestCase
         $provider = $this->makeProvider([
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $when], '{}'),
         ]);
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $until = $this->retryAfterUntil($provider);
-        $now = microtime(true);
 
-        $this->assertGreaterThan($now + 295.0, $until);
-        $this->assertLessThan($now + 305.0, $until, 'hostile far-future dates cannot park the worker past the 300s cap');
+        $this->assertSame(
+            1300.0,
+            $until,
+            'hostile far-future dates cannot park the worker past the 300s cap'
+        );
     }
 
     public function test_retry_after_unparseable_value_uses_default_interval(): void
@@ -1425,14 +1438,13 @@ final class MyanimelistTransportTest extends TestCase
         $provider = $this->makeProvider([
             'api.myanimelist.net' => new Response(429, ['Retry-After' => 'notadate'], '{}'),
         ]);
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $until = $this->retryAfterUntil($provider);
-        $now = microtime(true);
 
-        $this->assertGreaterThan($now, $until);
-        $this->assertLessThan($now + 5.0, $until);
+        $this->assertSame(1001.0, $until, 'garbage falls back to exactly one default interval');
     }
 
     /**
@@ -1458,15 +1470,14 @@ final class MyanimelistTransportTest extends TestCase
         $provider = $this->makeProvider([
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $corrupt], '{}'),
         ]);
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
 
         $until = $this->retryAfterUntil($provider);
-        $now = microtime(true);
 
-        $this->assertGreaterThan($now, $until, 'the safe default back-off is still armed');
-        $this->assertLessThan(
-            $now + 5.0,
+        $this->assertSame(
+            1001.0,
             $until,
             'a contradictory HTTP-date must not park the worker ~300s on the parser-shifted instant'
         );

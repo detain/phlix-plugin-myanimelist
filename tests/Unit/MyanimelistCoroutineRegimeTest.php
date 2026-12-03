@@ -213,9 +213,7 @@ final class MyanimelistCoroutineRegimeTest extends TestCase
             'the forced back-off must be armed before the refusal'
         );
 
-        $t0 = microtime(true);
         $this->assertNull($provider->findIdByTitle('Naruto'));
-        $this->assertLessThan(0.25, microtime(true) - $t0, 'refusal must not wall-sleep');
 
         $this->assertSame(0, $sleeps, 'a 300 s back-off must never reach the sleep seam');
         $this->assertSame(0, $ticks);

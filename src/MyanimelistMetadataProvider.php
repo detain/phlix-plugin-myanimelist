@@ -191,8 +191,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      *    workerman/http-client's ConnectionPool, whose periodic sweep closes
      *    any in-use connection idle on a response for longer than this and
      *    fails it with a 'read ... timeout' error. REAL enforcement.
-     * 2. Wall-clock deadline: {@see requestAndWait()} bounds its cooperative
-     *    wait at this value plus one second of grace. REAL enforcement.
+     * 2. Monotonic deadline: {@see requestAndWait()} bounds its cooperative
+     *    wait at this value plus one second of grace, measured on the
+     *    monotonic clock so a wall-clock step can neither stretch nor
+     *    collapse the bound. REAL enforcement.
      * 3. Per-request `timeout` option on the request array: INERT — the
      *    vendored Request never reads it; only ConnectionPool consults the
      *    pool-level copy. Kept as declarative documentation of intent.
@@ -203,7 +205,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * Pool-level connect timeout in seconds.
      *
      * workerman/http-client ships a 30-second connect budget by default —
-     * three times our whole wall-clock deadline, so a black-holed endpoint
+     * three times our whole deadline, so a black-holed endpoint
      * would sit in SYN until long after {@see requestAndWait()} had already
      * given up. The constructor passes this tighter value so the pool's
      * sweep fails a stuck connection attempt ('connect ... timeout') inside
@@ -236,7 +238,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * Upper bound (seconds) applied to a `Retry-After` back-off read from a
      * 429/503 response.
      *
-     * A malformed or hostile header (seconds-since-epoch values, or numeric
+     * A malformed or hostile header (absurd seconds values, or numeric
      * strings like `1e999` that overflow to INF) must never park a resident
      * worker indefinitely: finite values are clamped to this cap and
      * non-finite values fall back to the default interval.
@@ -325,13 +327,16 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private string $clientId;
 
     /**
-     * Unix timestamp (with microseconds) of the last API request, for rate limiting.
+     * Monotonic clock reading (seconds) at which the last API request's
+     * reserved slot falls, for rate limiting. Same base as {@see self::$clock};
+     * never a wall/epoch value.
      */
     private float $lastRequestTimestamp = 0.0;
 
     /**
-     * Unix timestamp (with microseconds) before which no further request may be
-     * issued, set from a `Retry-After` header on a 429/503 response.
+     * Monotonic clock reading (same base as {@see self::$clock}) before which
+     * no further request may be issued, set from a `Retry-After` header on a
+     * 429/503 response.
      *
      * The recorded deadline is clamped: the header's delay never exceeds
      * {@see MAX_RETRY_AFTER_SEC} and never enters $this as a non-finite value.
@@ -341,7 +346,8 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private float $retryAfterUntil = 0.0;
 
     /**
-     * In-memory response cache: md5(url) => [decoded JSON object, fetch time].
+     * In-memory response cache: md5(url) => [decoded JSON object, monotonic
+     * fetch stamp].
      *
      * Entries are checked against {@see CACHE_TTL_SEC} at read time and the
      * map is capped at {@see CACHE_MAX_ENTRIES} entries (oldest-inserted
@@ -373,7 +379,15 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private bool $disabled = false;
 
     /**
-     * Clock used for time measurements in rate limiting.
+     * Monotonic clock used for ALL measured intervals: rate-limit windows,
+     * Retry-After back-off deadlines, cache-freshness ages and the
+     * cooperative-wait bound.
+     *
+     * The default reading is `hrtime(true)` converted to seconds — immune to
+     * NTP corrections and manual wall-clock steps, which could otherwise
+     * stretch or collapse every interval above. The only wall-clock touch
+     * anywhere is the HTTP-date `Retry-After` branch (distance measured
+     * against `time()` at parse, then bridged onto this base).
      *
      * @var \Closure(): float
      */
@@ -514,7 +528,11 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         // strict identity against bool false, so only a genuine boolean
         // disable turns verification off — fail-safe for every other value.
         $this->verifyTls = ($settings['use_ssl_verification'] ?? true) !== false;
-        $this->clock = static fn(): float => microtime(true);
+        // Monotonic base (hrtime, seconds since an arbitrary boot-pinned
+        // origin) for ALL measured intervals: immune to NTP corrections and
+        // manual wall-clock steps, so a clock jump can never stretch or
+        // collapse a rate-limit window, back-off deadline or wait bound.
+        $this->clock = static fn(): float => (float) hrtime(true) / 1_000_000_000.0;
         $this->timerSleep = static function (float $seconds): void {
             Timer::sleep($seconds);
         };
@@ -536,9 +554,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     /**
      * Visible test seam for the timing clock (PG-178) — NOT plugin API.
      *
-     * The rate limiter and cache freshness read all time through
-     * {@see self::$clock}; tests drive it with a fake clock instead of
-     * sleeping wall time. These seams replace the former ReflectionProperty
+     * The rate limiter, cache freshness and the cooperative-wait deadline all
+     * read time through {@see self::$clock} (monotonic base); tests drive it
+     * with a fake clock instead of sleeping wall time. The one epoch touch is
+     * the HTTP-date `Retry-After` distance, measured at parse against
+     * `time()` and recorded onto this base — so a stepped fake clock still
+     * exercises single-base deadline math. These seams replace the former ReflectionProperty
      * injection of the private closures, which broke silently at runtime on
      * renames (phpstan analyses src/ only, and a renamed private property is
      * invisible to any static check over the test source).
@@ -1215,8 +1236,8 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             'headers' => $headers,
             // DECLARATIVE ONLY — the vendored Request never reads a per-request
             // `timeout`; ConnectionPool's sweep enforces the pool-level copy
-            // (constructor option), and requestAndWait()'s wall-clock deadline
-            // bounds the wait. The same constant names all three (see its
+            // (constructor option), and requestAndWait()'s monotonic-clock
+            // deadline bounds the wait. The same constant names all three (see its
             // docblock); keeping it here documents intent at the call site.
             'timeout' => self::HTTP_TIMEOUT_SEC,
             // Redirects are REFUSED outright: the vendored client (v3.1.3)
@@ -1258,12 +1279,15 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
 
         // Cooperative wait — yields to the event loop so other tasks proceed
-        // while the response is in flight. Bounded by WALL CLOCK (one
+        // while the response is in flight. Bounded by the MONOTONIC clock (one
         // HTTP_TIMEOUT_SEC plus a small grace — the deadline is the REAL
         // bound; the per-request `timeout` option above is declarative only)
         // so a lost callback can never wedge the worker: tick-counting would let
-        // any runtime that coalesces or fast-forwards ticks stretch the bound
-        // to arbitrary wall time.
+        // any runtime that coalesces or fast-forwards ticks stretch the bound to
+        // arbitrary elapsed time. The monotonic base keeps the bound a true
+        // measurement of elapsed time even across NTP corrections or manual
+        // wall-clock steps (a backward step must not extend the wait, a forward
+        // step must not cut it short).
         $deadline = ($this->clock)() + self::HTTP_TIMEOUT_SEC + 1.0;
         while (!$state['done'] && ($this->clock)() < $deadline) {
             ($this->waitTick)();
@@ -1487,7 +1511,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             // Pool-level options consumed by ConnectionPool's periodic sweep:
             // `timeout` bounds an in-use connection awaiting its response,
             // `connect_timeout` bounds the handshake itself (vendor default 30s
-            // would outlive our wall-clock deadline — see the constant).
+            // would outlive our deadline — see the constant).
             'timeout' => self::HTTP_TIMEOUT_SEC,
             'connect_timeout' => self::HTTP_CONNECT_TIMEOUT_SEC,
             'context' => self::tlsContext($this->verifyTls),
@@ -1579,9 +1603,14 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
                     $delaySeconds = min(max($candidate, 0.0), self::MAX_RETRY_AFTER_SEC);
                 }
             } else {
-                // HTTP-date form: the wait is the distance from NOW to the
-                // instant named (never the raw timestamp); a past date means
-                // the server already released us, so keep the safe default.
+                // HTTP-date form: the header names an ABSOLUTE wall instant,
+                // so its distance must be measured against the epoch clock
+                // (`time()`), never the monotonic base — the two origins are
+                // unrelated and mixing them yields a meaningless delta. The
+                // resulting distance is then bridged onto the monotonic base
+                // below ($until = clock() + delay), keeping every deadline
+                // comparison single-base. A past date means the server already
+                // released us, so keep the safe default.
                 // The timezone argument is REQUIRED, not decorative: RFC 7231
                 // dates are by definition GMT, but createFromFormat's `\G\M\T`
                 // is a literal — without an explicit UTC the wall-clock
@@ -1601,7 +1630,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
                 // header verbatim. Contradictory or non-canonical dates then
                 // take the same safe-default path as unparseable ones.
                 if ($when !== false && $when->format(\DateTimeInterface::RFC7231) === $retryAfter) {
-                    $candidate = (float) ($when->getTimestamp() - (int) floor(($this->clock)()));
+                    $candidate = (float) ($when->getTimestamp() - time());
                     if (is_finite($candidate) && $candidate > 0.0) {
                         $delaySeconds = min($candidate, self::MAX_RETRY_AFTER_SEC);
                     }
@@ -1634,8 +1663,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         // Reserve this caller's slot BEFORE yielding: the next permitted
         // instant honours both the inter-request interval and any recorded
-        // Retry-After deadline. Publishing it synchronously means a concurrent
-        // caller entering while we sleep computes its own slot after ours.
+        // Retry-After deadline — all terms are readings on the monotonic
+        // base, so they remain comparable across any clock step. Publishing
+        // it synchronously means a concurrent caller entering while we sleep
+        // computes its own slot after ours.
         $observedDeadline = $this->retryAfterUntil;
         $next = max($now, $this->lastRequestTimestamp + self::RATE_LIMIT_INTERVAL_SEC, $observedDeadline);
         $this->lastRequestTimestamp = $next;

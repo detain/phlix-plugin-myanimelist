@@ -445,11 +445,12 @@ final class MyanimelistMetadataProviderTest extends TestCase
      *
      * Asserting "does not throw" alone would not have caught a
      * reintroduction of that call, since a successful-but-slow HTTP
-     * response also does not throw. This test additionally asserts
-     * `onEnable()` returns near-instantly: if it ever again reaches
-     * {@see enforceRateLimit()} on an unthrottled first call, it would take
-     * at least `RATE_LIMIT_INTERVAL_SEC` (1s via the injected blocking
-     * `usleep` timerSleep) — this fails long before that.
+     * response also does not throw. This test proves the absence of any
+     * rate-limiter traffic on the seam records instead of wall-time
+     * thresholds: {@see enforceRateLimit()} synchronously reserves its slot
+     * in $lastRequestTimestamp before (possibly) sleeping, so any
+     * reintroduced request path leaves a non-zero stamp and/or a recorded
+     * sleep — both asserted empty here, deterministically.
      */
     public function test_on_enable_completes_without_network_io_or_rate_limit_delay(): void
     {
@@ -458,15 +459,26 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         $provider = $this->makeProvider();
 
-        $start = microtime(true);
-        $provider->onEnable($container);
-        $elapsed = microtime(true) - $start;
+        // Count instead of block: every delay the limiter tries to take is
+        // recorded (S-myanimelist-03 replaces the old wall-clock threshold).
+        $sleeps = [];
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+        });
 
-        $this->assertLessThan(
-            0.25,
-            $elapsed,
-            'onEnable() took ' . $elapsed . 's — it must never perform network I/O or wait out '
-                . 'the rate limiter; either would surface to the admin UI as "the request timed out".',
+        $provider->onEnable($container);
+
+        $this->assertSame([], $sleeps, 'onEnable() waited on the rate limiter.');
+
+        // Slot-never-reserved is the stronger stamp: a reintroduced API call
+        // would reserve its limiter slot synchronously, however instant.
+        $lastReq = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'lastRequestTimestamp');
+        $this->assertSame(
+            0.0,
+            $lastReq->getValue($provider),
+            'onEnable() reached the rate-limited request path — it must never '
+                . 'perform network I/O; either would surface to the admin UI as '
+                . '"the request timed out".'
         );
     }
 
@@ -1497,14 +1509,17 @@ final class MyanimelistMetadataProviderTest extends TestCase
      * PG-178: the recorded back-off is slept out on the INJECTED clock, not
      * wall time. A fake clock + recording timerSleep prove the exact virtual
      * delay was honored, the deadline cleared, and the next-request stamp
-     * moved — with zero real sleeping (the wall-time upper bound pins that).
+     * moved — zero real sleeping is pinned by construction: every delay the
+     * limiter could take goes through the recording seam, so the test itself
+     * executes no wall sleep at all (no wall-time threshold assert needed).
      */
     public function test_enforce_rate_limit_waits_out_recorded_back_off(): void
     {
         $provider = $this->makeProvider();
 
         // 1_760_000_000.25 and +0.25 are exact IEEE-754 values — the virtual
-        // arithmetic below needs no float delta.
+        // arithmetic below needs no float delta. The base value itself is an
+        // opaque reading of the monotonic clock, not an epoch instant.
         $now = 1_760_000_000.25;
         /** @var list<float> $sleeps */
         $sleeps = [];
@@ -1523,9 +1538,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $prop->setAccessible(true);
         $prop->setValue($provider, 1_760_000_000.5);
 
-        $wallStart = microtime(true);
         $this->invokePrivate($provider, 'enforceRateLimit', []);
-        $wallElapsed = microtime(true) - $wallStart;
 
         // Honored exactly: one virtual sleep of the remaining 0.25s, clock at
         // the deadline — a second (rate-interval) sleep, none, or a fake sleep
@@ -1539,12 +1552,6 @@ final class MyanimelistMetadataProviderTest extends TestCase
             1_760_000_000.5,
             $this->readPrivate($provider, 'lastRequestTimestamp'),
             'lastRequestTimestamp must be stamped from the injected clock',
-        );
-        // Zero wall sleeping — timing is driven entirely by the seam.
-        $this->assertLessThan(
-            0.05,
-            $wallElapsed,
-            'back-off must not sleep wall time when a fake clock is injected',
         );
     }
 
@@ -1759,6 +1766,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
     public function test_record_retry_after_from_response_parses_retry_after_header(): void
     {
         $provider = $this->makeProvider();
+        // Fixed monotonic fake base: the deadline records onto the clock seam,
+        // so the math below is exact (S-myanimelist-03).
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
         $retryAfterProp = $reflection->getProperty('retryAfterUntil');
@@ -1773,19 +1783,19 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         $method->invoke($provider, $response);
 
-        $newValue = $retryAfterProp->getValue($provider);
-        $this->assertGreaterThan(microtime(true) + 4.0, $newValue);
+        // 5 seconds from the fake base, recorded on the monotonic base.
+        $this->assertSame(1005.0, $retryAfterProp->getValue($provider));
     }
 
     public function test_record_retry_after_uses_default_when_no_retry_after_header(): void
     {
         $provider = $this->makeProvider();
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
         $retryAfterProp = $reflection->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
 
-        $before = microtime(true);
         $retryAfterProp->setValue($provider, 0.0);
 
         $method = $reflection->getMethod('recordRetryAfterFromResponse');
@@ -1796,21 +1806,21 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         $method->invoke($provider, $response);
 
-        $newValue = $retryAfterProp->getValue($provider);
-        // Should be set to approximately before + RATE_LIMIT_INTERVAL_SEC (1.0)
-        $this->assertGreaterThanOrEqual($before + 0.9, $newValue);
+        // Default RATE_LIMIT_INTERVAL_SEC (1.0) from the fake base, exactly.
+        $this->assertSame(1001.0, $retryAfterProp->getValue($provider));
     }
 
     public function test_record_retry_after_does_not_decrease_existing_backoff(): void
     {
         $provider = $this->makeProvider();
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
         $retryAfterProp = $reflection->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
 
-        // Set a long backoff in the future
-        $longBackoff = microtime(true) + 100.0;
+        // Set a long backoff on the same monotonic base
+        $longBackoff = 1300.0;
         $retryAfterProp->setValue($provider, $longBackoff);
 
         $method = $reflection->getMethod('recordRetryAfterFromResponse');
@@ -1828,6 +1838,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
     public function test_record_retry_after_clamps_absurdly_large_headers(): void
     {
         $provider = $this->makeProvider();
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
         $retryAfterProp = $reflection->getProperty('retryAfterUntil');
@@ -1840,18 +1851,17 @@ final class MyanimelistMetadataProviderTest extends TestCase
         // A year in seconds: far beyond any sane back-off window.
         $response = new \Workerman\Http\Response(429, ['Retry-After' => '3153600000'], '');
 
-        $before = microtime(true);
         $method->invoke($provider, $response);
 
-        $newValue = $retryAfterProp->getValue($provider);
-        // Clamped to MAX_RETRY_AFTER_SEC (300): parked ~5 minutes, never a century.
-        $this->assertGreaterThan($before + 290.0, $newValue);
-        $this->assertLessThanOrEqual(microtime(true) + 300.5, $newValue);
+        // Clamped to MAX_RETRY_AFTER_SEC (300): parked ~5 minutes on the fake
+        // base (1000 + 300 = 1300), never a century.
+        $this->assertSame(1300.0, $retryAfterProp->getValue($provider));
     }
 
     public function test_record_retry_after_falls_back_on_non_finite_header_values(): void
     {
         $provider = $this->makeProvider();
+        $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
         $retryAfterProp = $reflection->getProperty('retryAfterUntil');
@@ -1865,14 +1875,202 @@ final class MyanimelistMetadataProviderTest extends TestCase
         // the old code recorded retryAfterUntil = INF (Timer::sleep(INF)).
         $response = new \Workerman\Http\Response(503, ['Retry-After' => '1e999'], '');
 
-        $before = microtime(true);
         $method->invoke($provider, $response);
 
         $newValue = $retryAfterProp->getValue($provider);
         $this->assertFinite($newValue);
-        // Non-finite values fall back to the default RATE_LIMIT_INTERVAL_SEC (1.0).
-        $this->assertGreaterThanOrEqual($before + 0.9, $newValue);
-        $this->assertLessThanOrEqual($before + 2.0, $newValue);
+        // Non-finite values fall back to the default RATE_LIMIT_INTERVAL_SEC
+        // (1.0) from the fake base, exactly.
+        $this->assertSame(1001.0, $newValue);
+    }
+
+    // -------------------------------------------------------------------------
+    // Monotonic clock base: deadline math survives clock steps
+    // (S-myanimelist-03 / phlix-myanimelist-033)
+    // -------------------------------------------------------------------------
+
+    /**
+     * The HTTP-date Retry-After branch is the one place an ABSOLUTE wall
+     * instant meets the monotonic base: the distance must be measured
+     * epoch-to-epoch at parse time and only then bridged onto the clock base.
+     * A fake base far from the epoch (hrtime-style small origin) makes a
+     * mixed-base mistake arithmetic-convincing: pre-fix math computed
+     * timestamp - fake-base(1000) ≈ 1.7e9, clamped to MAX_RETRY_AFTER_SEC,
+     * landing the deadline at exactly 1300.0 instead of ≈ 1090.
+     */
+    public function test_retry_after_http_date_records_distance_on_monotonic_base(): void
+    {
+        $provider = $this->makeProvider();
+        $provider->setClockForTest(static fn(): float => 1000.0);
+
+        $reflection = new \ReflectionClass($provider);
+        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp->setAccessible(true);
+        $retryAfterProp->setValue($provider, 0.0);
+
+        $method = $reflection->getMethod('recordRetryAfterFromResponse');
+        $method->setAccessible(true);
+
+        $header = (new \DateTimeImmutable('now +90 seconds', new \DateTimeZone('UTC')))
+            ->format(\DateTimeInterface::RFC7231);
+        $response = new \Workerman\Http\Response(503, ['Retry-After' => $header], '');
+
+        $method->invoke($provider, $response);
+
+        // ~90s remaining, bridged onto the fake base: deadline ≈ 1000 + 90.
+        // The ±1.5s window only absorbs RFC7231 second-truncation at header
+        // build; the pre-fix 1300.0 clamp value is far outside it.
+        $newValue = $retryAfterProp->getValue($provider);
+        $this->assertGreaterThan(1087.5, $newValue);
+        $this->assertLessThan(1091.5, $newValue);
+    }
+
+    /**
+     * Backward step of the measured base (what an NTP correction looks like
+     * to a wall clock): a recorded back-off deadline must HOLD single-base
+     * math — reserve the original deadline, and keep the inter-request
+     * window anchored to the reserved slot, never to the stepped-down now.
+     */
+    public function test_backwards_clock_step_still_holds_rate_limit_window(): void
+    {
+        $provider = $this->makeProvider();
+
+        $now = 1000.0;
+        $provider->setClockForTest(static function () use (&$now): float {
+            return $now;
+        });
+
+        $sleeps = [];
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+            // Consumes nothing: the caller controls $now, so every assertion
+            // sees the same stepped base.
+        });
+
+        $reflection = new \ReflectionClass($provider);
+        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp->setAccessible(true);
+        $lastReqProp = $reflection->getProperty('lastRequestTimestamp');
+        $lastReqProp->setAccessible(true);
+        $lastReqProp->setValue($provider, 0.0);
+
+        $record = $reflection->getMethod('recordRetryAfterFromResponse');
+        $record->setAccessible(true);
+        $record->invoke($provider, new \Workerman\Http\Response(429, ['Retry-After' => '300'], ''));
+        $this->assertSame(1300.0, $retryAfterProp->getValue($provider));
+
+        $enforce = $reflection->getMethod('enforceRateLimit');
+        $enforce->setAccessible(true);
+
+        // Step the base BACKWARD by 300s, then enforce.
+        $now = 700.0;
+        $enforce->invoke($provider);
+
+        // wait = 1300 - 700: the deadline held on the base, it did not
+        // collapse to the stepped-down now.
+        $this->assertSame([600.0], $sleeps);
+        $this->assertSame(1300.0, $lastReqProp->getValue($provider));
+        // Deadline was observed and consumed by this caller → cleared.
+        $this->assertSame(0.0, $retryAfterProp->getValue($provider));
+
+        // Second call on the stepped base: the inter-request window runs from
+        // the RESERVED slot (1300), so a backward step cannot launder it —
+        // wait = 1301 - 700.
+        $enforce->invoke($provider);
+        $this->assertSame([600.0, 601.0], $sleeps);
+        $this->assertSame(1301.0, $lastReqProp->getValue($provider));
+    }
+
+    /**
+     * Forward step of the measured base: only the genuinely remaining slice
+     * of the deadline is slept, still computed single-base.
+     */
+    public function test_forwards_clock_step_shortens_only_the_genuine_remaining_wait(): void
+    {
+        $provider = $this->makeProvider();
+
+        $now = 1000.0;
+        $provider->setClockForTest(static function () use (&$now): float {
+            return $now;
+        });
+
+        $sleeps = [];
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+        });
+
+        $reflection = new \ReflectionClass($provider);
+        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp->setAccessible(true);
+        $lastReqProp = $reflection->getProperty('lastRequestTimestamp');
+        $lastReqProp->setAccessible(true);
+        $lastReqProp->setValue($provider, 0.0);
+
+        $record = $reflection->getMethod('recordRetryAfterFromResponse');
+        $record->setAccessible(true);
+        $record->invoke($provider, new \Workerman\Http\Response(429, ['Retry-After' => '300'], ''));
+        $this->assertSame(1300.0, $retryAfterProp->getValue($provider));
+
+        $enforce = $reflection->getMethod('enforceRateLimit');
+        $enforce->setAccessible(true);
+
+        // Step FORWARD by 250s: 50s genuinely remain on the deadline.
+        $now = 1250.0;
+        $enforce->invoke($provider);
+        $this->assertSame([50.0], $sleeps);
+        $this->assertSame(1300.0, $lastReqProp->getValue($provider));
+        $this->assertSame(0.0, $retryAfterProp->getValue($provider));
+
+        // Next window runs from the reserved slot: wait = 1301 - 1250.
+        $enforce->invoke($provider);
+        $this->assertSame([50.0, 51.0], $sleeps);
+    }
+
+    /**
+     * Inter-request window across both step directions with no back-off in
+     * effect: elapsed ≥ interval after a forward step sleeps nothing; a
+     * later backward step must NOT let the window be re-slept from scratch —
+     * it still runs from the last reserved slot.
+     */
+    public function test_inter_request_window_survives_clock_steps(): void
+    {
+        $provider = $this->makeProvider();
+
+        $now = 1000.0;
+        $provider->setClockForTest(static function () use (&$now): float {
+            return $now;
+        });
+
+        $sleeps = [];
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+        });
+
+        $reflection = new \ReflectionClass($provider);
+        $lastReqProp = $reflection->getProperty('lastRequestTimestamp');
+        $lastReqProp->setAccessible(true);
+        $lastReqProp->setValue($provider, 0.0);
+
+        $enforce = $reflection->getMethod('enforceRateLimit');
+        $enforce->setAccessible(true);
+
+        // First request on a virgin limiter: slot reserved at now, no sleep.
+        $enforce->invoke($provider);
+        $this->assertSame(1000.0, $lastReqProp->getValue($provider));
+        $this->assertSame([], $sleeps);
+
+        // Forward step past the window: nothing owed.
+        $now = 1020.0;
+        $enforce->invoke($provider);
+        $this->assertSame(1020.0, $lastReqProp->getValue($provider));
+        $this->assertSame([], $sleeps);
+
+        // Backward step inside the freshly reserved window: the wait runs
+        // from the reserved slot (1021), not from a re-anchored interval.
+        $now = 1019.5;
+        $enforce->invoke($provider);
+        $this->assertSame([1.5], $sleeps);
+        $this->assertSame(1021.0, $lastReqProp->getValue($provider));
     }
 
     // -------------------------------------------------------------------------
@@ -2343,6 +2541,14 @@ final class MyanimelistMetadataProviderTest extends TestCase
     // Constructor - clock property
     // -------------------------------------------------------------------------
 
+    /**
+     * The default clock must be the MONOTONIC base (S-myanimelist-03):
+     * finite, non-decreasing, and — the discriminating part — NOT epoch-scale.
+     * An hrtime-since-boot reading in seconds is orders of magnitude below
+     * the current Unix epoch; a wall/microtime base would sit at or above it,
+     * so the epoch-magnitude pin below convicts any regression to
+     * microtime/time while staying hermetic (no timing thresholds).
+     */
     public function test_constructor_sets_clock_closure(): void
     {
         $provider = $this->makeProvider();
@@ -2354,12 +2560,26 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $clock = $clockProp->getValue($provider);
         $this->assertIsCallable($clock);
 
-        $before = microtime(true);
-        $time = $clock();
-        $after = microtime(true);
+        $first = $clock();
+        // Ensure measurable progress between the two reads if the clock can
+        // resolve at all; the assert below only needs non-decreasing order.
+        usleep(1000);
+        $second = $clock();
 
-        $this->assertGreaterThanOrEqual($before, $time);
-        $this->assertLessThanOrEqual($after, $time);
+        $this->assertIsFloat($first);
+        $this->assertIsFloat($second);
+        $this->assertFinite($first);
+        $this->assertFinite($second);
+        $this->assertGreaterThanOrEqual($first, $second, 'monotonic clock must never step backward');
+
+        // Non-epoch base: uptime-since-boot in seconds is far below "seconds
+        // since 1970". This is the exact property the old wall-clock base
+        // violated.
+        $this->assertLessThan(
+            (float) time(),
+            $second,
+            'clock base must be monotonic (hrtime), not seconds-since-epoch'
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -2426,12 +2646,16 @@ final class MyanimelistMetadataProviderTest extends TestCase
     {
         $provider = $this->makeProvider();
 
+        // Constant fake monotonic base — the interval math is exact, no
+        // wall-time delta needed (S-myanimelist-03).
+        $provider->setClockForTest(static fn(): float => 1000.0);
+
         $reflection = new \ReflectionClass($provider);
 
-        // Set lastRequestTimestamp to now (so elapsed will be ~0)
+        // Slot reserved at exactly the current reading (elapsed = 0).
         $lastReqProp = $reflection->getProperty('lastRequestTimestamp');
         $lastReqProp->setAccessible(true);
-        $lastReqProp->setValue($provider, microtime(true));
+        $lastReqProp->setValue($provider, 1000.0);
 
         // Track whether timerSleep was called
         $sleepCalled = false;
@@ -2452,7 +2676,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->invokePrivate($provider, 'enforceRateLimit', []);
 
         $this->assertTrue($sleepCalled, 'timerSleep should have been called');
-        $this->assertEqualsWithDelta(1.0, $sleepDuration, 0.05, 'Should sleep for ~1 second (RATE_LIMIT_INTERVAL_SEC)');
+        $this->assertSame(1.0, $sleepDuration, 'Should sleep exactly RATE_LIMIT_INTERVAL_SEC on the fake base');
     }
 
     // -------------------------------------------------------------------------

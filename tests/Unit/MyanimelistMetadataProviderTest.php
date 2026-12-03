@@ -3132,4 +3132,149 @@ final class MyanimelistMetadataProviderTest extends TestCase
             'the client built after a disable must be fresh, not the pool of the previous enable'
         );
     }
+
+    // -------------------------------------------------------------------------
+    // S-myanimelist-08 (phlix-myanimelist-009, phlix-myanimelist-035):
+    // 503 back-off pinned end-to-end, and the six arms from the coverage
+    // audit accounted for by name.
+    //
+    // Arm ledger (each exercised by a named test — no @codeCoverageIgnore
+    // was needed once the cheap drivers were added):
+    //   1. default timerSleep closure (constructor: Timer::sleep leg)
+    //      -> test_default_timer_sleep_blocks_through_the_vendor_timer()
+    //   2. default waitTick closure (constructor: 1ms usleep leg)
+    //      -> test_default_wait_tick_blocks_the_one_millisecond_interval()
+    //   3. image width passthrough arm (normalizeImageGroups)
+    //      -> test_normalize_image_groups_carries_present_int_width_and_height()
+    //   4. image height passthrough arm (same site)
+    //      -> test_normalize_image_groups_carries_present_int_width_and_height()
+    //   5. lookup() disabled guard
+    //      -> test_lookup_is_inert_after_on_disable()
+    //   6. formatByteSize all-zero digit arm
+    //      -> test_format_byte_size_renders_zero_as_single_zero_digit()
+    // -------------------------------------------------------------------------
+
+    /**
+     * phlix-myanimelist-009: a 503 must record a Retry-After back-off through
+     * the REAL transport path (fake client -> requestAndWait ->
+     * handleResponseObject), not just in the isolated parser tests. Deleting
+     * the `|| $status === 503` arm makes handleResponseObject treat 503 like
+     * any other non-2xx: no deadline is recorded, and the next lookup waits
+     * only the 1 s request interval instead of the advertised 30 s — both
+     * deadline assertions below then go RED.
+     */
+    public function test_503_response_records_retry_after_backoff_end_to_end(): void
+    {
+        $provider = new MyanimelistMetadataProvider(['client_id' => 'test-id']);
+        $provider->setClockForTest(static fn (): float => 1_000.0);
+
+        /** @var list<float> $sleeps */
+        $sleeps = [];
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+        });
+
+        $fakeClient = new class(new \Workerman\Http\Response(503, ['Retry-After' => '30'], 'service unavailable')) extends \Workerman\Http\Client {
+            public function __construct(private \Workerman\Http\Response $response)
+            {
+                // Deliberately skip parent::__construct(): the real ctor builds
+                // a ConnectionPool + coroutine Channel that need a running loop.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                ($options['success'])($this->response);
+
+                return null;
+            }
+        };
+
+        $reflection = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $httpClient = $reflection->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($provider, $fakeClient);
+
+        $retryAfter = $reflection->getProperty('retryAfterUntil');
+        $retryAfter->setAccessible(true);
+        $cache = $reflection->getProperty('cache');
+        $cache->setAccessible(true);
+
+        // First lookup: served a 503 -> the failure shape, nothing cached, and
+        // the recorded deadline is clock() + 30 s on the fake monotonic base.
+        $this->assertSame([], $provider->fetchAnimeMetadata(1));
+        $this->assertSame(1_030.0, $retryAfter->getValue($provider));
+        $this->assertSame([], $sleeps, 'the first request is not rate-limited');
+        $this->assertCount(0, $cache->getValue($provider), 'a 503 body is never cached');
+
+        // Second lookup: the recorded deadline gates it — enforceRateLimit()
+        // sleeps exactly the 30 s the header advertised (not the 1 s interval,
+        // not an arbitrary wait), consumes the deadline...
+        $this->assertSame([], $provider->fetchAnimeMetadata(1));
+        $this->assertSame([30.0], $sleeps);
+
+        // ...and the fresh 503 re-records it for whoever comes next.
+        $this->assertSame(1_030.0, $retryAfter->getValue($provider));
+    }
+
+    /**
+     * phlix-myanimelist-035, arm 6: the all-zero digit arm of formatByteSize.
+     * Zero bytes (int 0 and the raw '000' digit-string a broken Content-Length
+     * could carry) ltrim to the empty string — the arm pins them back to a
+     * single '0' so the line renders '0-byte (0 MiB)', not '-byte (... MiB)'.
+     */
+    public function test_format_byte_size_renders_zero_as_single_zero_digit(): void
+    {
+        $method = new \ReflectionMethod(MyanimelistMetadataProvider::class, 'formatByteSize');
+        $method->setAccessible(true);
+
+        $this->assertSame('0-byte (0 MiB)', $method->invoke(null, 0));
+        $this->assertSame('0-byte (0 MiB)', $method->invoke(null, '000'));
+    }
+
+    /**
+     * phlix-myanimelist-035, arm 1: the constructor's default timerSleep —
+     * the production leg that hands the wait to Workerman\Timer::sleep(). The
+     * visible seam replaces it in every other test, so this arm never ran
+     * until now. Driven without an event loop, Timer::sleep() takes its
+     * documented no-loop fallback (a plain usleep), so a 2 ms delay is safe
+     * to execute here. The lower bound proves the leg really waits, with a
+     * half-margin so signal-interrupted usleep() returns cannot flake.
+     */
+    public function test_default_timer_sleep_blocks_through_the_vendor_timer(): void
+    {
+        $provider = new MyanimelistMetadataProvider(['client_id' => 'test-id']);
+
+        $property = (new \ReflectionClass($provider))->getProperty('timerSleep');
+        $property->setAccessible(true);
+        /** @var \Closure(float): void $timerSleep */
+        $timerSleep = $property->getValue($provider);
+
+        $start = hrtime(true);
+        $timerSleep(0.002);
+        $elapsedMs = (hrtime(true) - $start) / 1_000_000;
+
+        $this->assertGreaterThanOrEqual(1.0, $elapsedMs);
+    }
+
+    /**
+     * phlix-myanimelist-035, arm 2: the constructor's default waitTick — the
+     * cooperative deadline-loop's 1 ms block when no runtime hooks are
+     * present (the hooked runtime turns the same usleep into a yield). Same
+     * half-margin policy as the timerSleep pin above.
+     */
+    public function test_default_wait_tick_blocks_the_one_millisecond_interval(): void
+    {
+        $provider = new MyanimelistMetadataProvider(['client_id' => 'test-id']);
+
+        $property = (new \ReflectionClass($provider))->getProperty('waitTick');
+        $property->setAccessible(true);
+        /** @var \Closure(): void $waitTick */
+        $waitTick = $property->getValue($provider);
+
+        $start = hrtime(true);
+        $waitTick();
+        $elapsedMs = (hrtime(true) - $start) / 1_000_000;
+
+        $this->assertGreaterThanOrEqual(0.5, $elapsedMs);
+    }
 }

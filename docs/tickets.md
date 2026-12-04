@@ -1,8 +1,11 @@
 # Ticket-ID legend
 
-One-line index of the internal ticket IDs cited in this plugin's prose
-(`PG-###`, `MAL-##`, `item-5c3`). The IDs name the review/plan items that
-drove each behavior; the code comments remain the operative documentation.
+One-line index of the internal ticket IDs (`PG-###`, `MAL-##`, `item-5c3`)
+cited across this repo's prose — package code (`src/`), tests (`tests/`),
+GitHub workflow files (`.github/workflows/`), and helper scripts
+(`scripts/`). The IDs name the review/plan items that drove each behavior;
+the code comments remain the operative documentation. A per-file pointer
+lives in `MyanimelistMetadataProvider`'s class docblock.
 
 | ID | Topic |
 |----|-------|
@@ -19,10 +22,15 @@ drove each behavior; the code comments remain the operative documentation.
 | PG-177 | `httpGetJson()` is protected seam-by-design: the class's only protected method, a load-bearing test-override surface; the class is deliberately not final. |
 | PG-178 | Visible `*ForTest` seams (`setClockForTest` / `setTimerSleepForTest` / `setWaitTickForTest`) replacing silent-breakage `ReflectionProperty` injection. |
 | PG-179 | `client_id` header-injection guard — printable ASCII only, anchored with `\z` (not `$`) so a trailing-LF value cannot bypass the CRLF check. |
-| MAL-01 | Same-repo fork isolation of the Codacy coverage upload — fail-closed enable switch (cited in `tests/Unit/SecurityAuditCheckTest.php`). |
+| MAL-01 | Same-repo fork isolation of the Codacy coverage upload — fail-closed enable switch plus the same-repo predicate (cited in `tests/Unit/SecurityAuditCheckTest.php` and `.github/workflows/test.yml`). |
+| MAL-02 | Rate-limiter yield-safety: callers interleaving across the wait yield each reserve a distinct slot — no shared-slot burst (cited jointly with MAL-08 in one `enforceRateLimit` test docblock). |
 | MAL-03 | Least-privilege top-level `permissions: contents: read` pins in `.github/workflows/test.yml` and `dispatch.yml`. |
-| MAL-04 | `actions/checkout@v6` pinned to the estate-canonical full SHA `d23441a48e516b6c34aea4fa41551a30e30af803` (v6.1.0). |
+| MAL-04 | Checkout-action pin ticket: `actions/checkout` is pinned in workflows to an estate-canonical full SHA rather than a mutable tag; the current pin is v7.0.1 `3d3c42e5aac5ba805825da76410c181273ba90b1` (the earlier v6.1.0 pin `d23441a4…` was rotated away by dc91e02). |
+| MAL-06 | TLS-posture resolve-once boundary: `use_ssl_verification` is resolved once in the constructor into the typed `verifyTls` property, so the provider carries the posture before any client is built (tested with MAL-13's fail-safe direction). |
+| MAL-08 | Rate-limiter wake-truth: a newer back-off deadline survives the first caller's wake, and a throwing sleep is contained (cited jointly with MAL-02 in one `enforceRateLimit` test docblock). |
 | MAL-09 | Loss-of-peer-authentication wording for `use_ssl_verification=false` — the channel stays TLS-encrypted; verification is what is dropped. |
 | MAL-11 | Re-enable self-healing: `onEnable()` reopens the latch and `onDisable()` drops `$httpClient`, so a reused same instance cannot inherit stale state. |
 | MAL-13 | Fail-safe coercion direction for TLS verification: only boolean `false` disables it; ambiguous values resolve to verified. |
+| MAL-15 | Body-cap warnings keep three distinct phrasings (declared Content-Length vs stream size vs bytes read) and render sizes as human-readable `N,NNN,NNN-byte (M MiB)` rather than raw digit runs. |
+| MAL-18 | `scripts/add-copyright-headers.py` splits camelCase per path segment before capitalising generated file titles. |
 | item-5c3 | The `plan_plugins` boot-I/O landmine (the 2026-07-18 production revert in the sibling plugin line): `onEnable()` must do zero network I/O and never block every resident worker at boot. |

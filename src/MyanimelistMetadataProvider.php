@@ -25,6 +25,8 @@ use Workerman\Timer;
  *
  * Fetches anime metadata (titles, descriptions, episodes, ratings, images) from
  * the official MyAnimeList API v2 over HTTPS/JSON.
+ * Internal ticket IDs cited in this file's prose (PG-###, MAL-##, item-5c3)
+ * are indexed with one-line topics in `docs/tickets.md`.
  *
  * ## Features
  *
@@ -32,9 +34,11 @@ use Workerman\Timer;
  * - Client-ID authentication via the `X-MAL-CLIENT-ID` header
  * - Rate limiting — ~1 request/second PER RESIDENT WORKER, honoring MAL's
  *   implicit limit. The limiter state (`$lastRequestTimestamp`) and any
- *   recorded back-off deadline are process-local, so a fleet of ~14 resident
- *   workers is roughly a workers × 1/s aggregate against MAL, not 1/s
- *   fleet-wide. `Retry-After` back-off from 429/503 is clamped to a finite
+ *   recorded back-off deadline are process-local, so a pool of N resident
+ *   workers presents roughly N requests/second aggregate against MAL (worker
+ *   count is config-dependent; the estate-default server pool runs ~14
+ *   workers, so roughly 14/s there) — not 1/s fleet-wide. `Retry-After`
+ *   back-off from 429/503 is clamped to a finite
  *   cap so a resident worker can never be parked by an arbitrarily large
  *   header
  * - Coroutine-regime detection (phlix-myanimelist-001): the rate limiter and
@@ -48,7 +52,7 @@ use Workerman\Timer;
  *   requestAndWait() hands the client no success/error callbacks and
  *   consumes its direct Response return — the vendor's own suspend/resume
  *   leg with zero poll ticks; every other topology keeps the callback+poll
- *   fallback the host CLAUDE.md sanctions
+ *   fallback the phlix-server/CLAUDE.md sanctions
  * - In-memory response caching — identical URLs are served from memory while
  *   fresh (1-hour TTL) and the cache is capped (512 entries, oldest evicted),
  *   so a resident worker's view of MAL cannot freeze at a stale snapshot
@@ -107,9 +111,10 @@ use Workerman\Timer;
  * Every request carries the `X-MAL-CLIENT-ID: <client_id>` header and
  * identifies itself with the `User-Agent: phlix-plugin-myanimelist/<version>
  * (+https://github.com/detain/phlix-plugin-myanimelist)` attribution header.
- * Search: `GET /anime?q=<query>&limit=100`, following `paging.next` within a
- * small page budget so exact matches ranked below the first page are still
- * reachable (phlix-myanimelist-012).
+ * Search: `GET /anime?q=<query>&limit=100&fields=id,title,alternative_titles`,
+ * following `paging.next` within a small page budget (at most
+ * `SEARCH_MAX_PAGES` pages) so exact matches ranked below the first page are
+ * still reachable (phlix-myanimelist-012).
  * Details: `GET /anime/{id}?fields=...`.
  *
  * @see https://myanimelist.net/apiconfig/references/api/v2
@@ -271,8 +276,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      *
      * MAL suggests approximately one request per second. The enforcing
      * state ($lastRequestTimestamp / $retryAfterUntil) is process-local,
-     * so this spaces each resident worker's OWN requests: a fleet of ~14
-     * workers is roughly 14/s aggregate, not 1/s fleet-wide.
+     * so this spaces each resident worker's OWN requests: a pool of N resident
+     * workers presents roughly N/s aggregate against MAL (worker count is
+     * config-dependent; the estate-default server pool runs ~14 workers),
+     * not 1/s fleet-wide.
      */
     private const RATE_LIMIT_INTERVAL_SEC = 1.0;
 
@@ -388,7 +395,8 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
     /**
      * Poll interval (seconds) of the cooperative-wait loop that awaits an
-     * async HTTP response. 1ms matches the host convention in CLAUDE.md.
+     * async HTTP response. 1ms matches the host convention in
+     * phlix-server/CLAUDE.md.
      */
     private const WAIT_INTERVAL_SEC = 0.001;
 
@@ -782,9 +790,11 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
 
     /**
-     * Called by the loader once when the plugin is enabled — and, once
-     * boot-time activation (plan_plugins F1) lands, on every worker start
-     * across all ~14 resident workers.
+     * Called by the loader once when the plugin is enabled. Boot-time
+     * activation on every worker start (server 73b51cdb, merged to master;
+     * no released server tag carries it yet) additionally runs this across
+     * the resident worker pool (worker count is config-dependent; the
+     * estate-default server pool runs ~14 workers).
      *
      * This is the cheap **wire** step ONLY: it resolves the host
      * MetadataManager from the container and registers a lightweight adapter.
@@ -1602,7 +1612,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      *    that already bounds fallback requests whose callbacks arrive late.
      * 2. CALLBACK+POLL FALLBACK — every other topology (hermetic doubles,
      *    hooked contexts the context probe declines): the canonical
-     *    CLAUDE.md pattern the transport has always used — `success`/`error`
+     *    phlix-server/CLAUDE.md pattern the transport has always used — `success`/`error`
      *    callbacks flip a shared `$state` flag and a monotonic-clock
      *    deadline loop yields via the tick seam until one fires or the
      *    budget is exhausted, so a lost callback can never wedge the caller.
@@ -1611,7 +1621,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * gate in {@see httpGetJson()}, which refuses unhooked workers outright
      * (phlix-myanimelist-001); a hooked worker calling OUTSIDE a native
      * coroutine takes the fallback, whose hook-yielded tick is the poll
-     * pattern the host CLAUDE.md sanctions.
+     * pattern the phlix-server/CLAUDE.md sanctions.
      *
      * @param string $url Full URL to request.
      *

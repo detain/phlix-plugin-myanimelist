@@ -114,10 +114,14 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
      *                                       {@see findCandidatesByTitle()} on
      *                                       the provider, phlix-myanimelist-012).
      *
-     * @return array<int, array{id: string, title: string, score?: int, overview?: string, poster_path?: string}>
+     * @return array<int, array{id: string, title?: string, score?: int, overview?: string, poster_path?: string}>
      *         Zero or one search result by default; ranked best-first with a
      *         `score` per row when `candidates` is set (head row enriched
-     *         exactly like the default result).
+     *         exactly like the default result). The `title` key is absent
+     *         ONLY on the details-blip stub row (resolved id, empty details)
+     *         — never a placeholder (phlix-myanimelist-029); the host fills
+     *         the display title from its own metadata per the absent-vs-null
+     *         shape law (phlix-myanimelist-006).
      */
     public function search(string $query, array $options = []): array
     {
@@ -142,11 +146,17 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
 
         $details = $this->provider->fetchAnimeMetadata($malId);
         if ($details === []) {
-            // We have a MAL ID but could not enrich it; still return a usable stub
-            // so the host can call getDetails() with the id.
+            // We have a MAL ID but enrichment blipped (a transient upstream
+            // 5xx counts as one, and there is no retry behind this call). The
+            // row carries the id only — the host can still resolve it through
+            // getDetails(). The user's query is NOT persisted as the title:
+            // a search string is not metadata, and writing it here would
+            // store the input blob as the display title on the host row
+            // (phlix-myanimelist-029). Absent title is the shape law form
+            // (phlix-myanimelist-006): the host fills the title from its own
+            // metadata rather than a placeholder string.
             return [[
-                'id'    => (string) $malId,
-                'title' => $query,
+                'id' => (string) $malId,
             ]];
         }
 

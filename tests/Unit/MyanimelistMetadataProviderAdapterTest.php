@@ -474,6 +474,13 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
     // search edge cases
     // -------------------------------------------------------------------------
 
+    /**
+     * Conviction pin (phlix-myanimelist-029): when the details hop blips to an
+     * empty map, the stub row must carry the resolved id with the title key
+     * ABSENT (never the query string, never present-null per the shape law of
+     * phlix-myanimelist-006). A prior arm wrote `'title' => $query`, persisting
+     * the user's search input as metadata whenever MAL 5xx'd with no retry.
+     */
     public function test_search_when_fetch_anime_metadata_returns_empty_details(): void
     {
         // Provider returns MAL ID but no details
@@ -487,12 +494,10 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         $adapter = new MyanimelistMetadataProviderAdapter($provider);
         $result = $adapter->search('Trigun');
 
-        // Should still return a usable stub with just id and title
-        $this->assertCount(1, $result);
-        $this->assertSame('42', $result[0]['id']);
-        $this->assertSame('Trigun', $result[0]['title']);
-        $this->assertArrayNotHasKey('overview', $result[0]);
-        $this->assertArrayNotHasKey('poster_path', $result[0]);
+        // Id-only row: title absent, and the query string never leaks in.
+        $this->assertSame([['id' => '42']], $result);
+        $this->assertArrayNotHasKey('title', $result[0]);
+        $this->assertStringNotContainsString('Trigun', json_encode($result));
     }
 
     public function test_search_with_details_having_no_synopsis_or_poster(): void

@@ -1,0 +1,37 @@
+# Changelog — phlix-plugin-myanimelist
+
+All notable changes to this plugin are documented here. The format follows
+Keep a Changelog; versions follow SemVer. Catalog release entries are built
+from git tags.
+
+## [Unreleased]
+
+- Wire the host PSR-3 logger at enable: `onEnable()` now resolves
+  `LoggerInterface` from the container and calls `setLogger()`, so the
+  previously dead `$this->logger?->` warning paths (unverified-TLS notice,
+  rate-limit/transport warnings) actually reach the log
+  (phlix-myanimelist-003).
+- Contain the registration last mile: a throw from `$container->get()` or
+  `registerProvider()` in `registerWithMetadataManager()` no longer escapes
+  `onEnable()` — it is logged as a one-line scrubbed warning and swallowed,
+  keeping plugin boot alive in every resident worker (phlix-myanimelist-019).
+- Drop the pooled HTTP client on disable: `onDisable()` nulls
+  `$httpClient` so a re-enabled same instance rebuilds a fresh transport
+  instead of reusing a pool built under the previous enable
+  (phlix-myanimelist-027; sockets still not actively closed — the vendor
+  client exposes no close API).
+- Tests: +3 unit tests (fake container asserts the LoggerInterface fetch +
+  setLogger landing; registration throw caught and logged; onDisable nulls
+  httpClient with a fresh rebuild after). Suite 267 tests / 747 assertions
+  green; phpstan level 9 clean.
+- MyAnimeList: title search now requests up to 100 entries per page and follows same-host `paging.next` links up to a 3-page budget, so exact matches ranked below MAL's top-10 popularity cut are found; the adapter `search()` exposes a `candidates` option returning the ranked scored list while default callers keep the zero-or-one top-1 shape [S-myanimelist-11]
+- `Fixed` `MyanimelistMetadataProviderAdapter::search()`: when the details hop blips to an
+  empty map (e.g. transient MAL 5xx, no retry behind the call), the stub result row now
+  carries the resolved `id` ONLY — the `title` key is absent instead of the user's search
+  query. A query string is not metadata; persisting it stored the input blob as the display
+  title. Absent (not null, not placeholder) per the phlix-myanimelist-006 shape law; the host
+  fills the title from its own metadata, and `getDetails()` still resolves the row by id.
+  `search()` docblock updated (was "usable stub"). Addresses phlix-myanimelist-029.
+- Provider docblock prose truth + ticket-ID legend (phlix-myanimelist-026/-037/-039/-043/-044/-045): rate-limit prose now states the aggregate honestly and parameterized — the limiter is process-local, so an N-worker pool presents roughly N/s against MAL (config-dependent; the estate-default server pool runs ~14 workers), not 1/s fleet-wide; the protocol note now shows the fields param `buildSearchUrl()` really sends (`&fields=id,title,alternative_titles`) and the 3-page `SEARCH_MAX_PAGES` budget; the `onEnable()` docblock reflects boot-time activation reality (server 73b51cdb merged to master, no released server tag carries it yet) instead of the stale "once F1 lands" future tense; every bare `CLAUDE.md` citation is qualified to `phlix-server/CLAUDE.md`; new `docs/tickets.md` indexes every bare internal ticket ID (PG-###, MAL-##, item-5c3) cited in src prose. Comment/doc-only: zero executable lines changed — suite 351 tests / 1615 assertions / 4 env-skips identical, phpstan level 9 clean. [S-myanimelist-20]
+- fix1 (S-myanimelist-20 r1 review, 0C/0M/2min/1i): docs/tickets.md header now scopes coverage honestly to every prose surface the rows actually cite (src/, tests/, .github/workflows/, scripts/); added rows for the previously missing cited IDs MAL-02, MAL-06, MAL-08, MAL-15 (tests) and MAL-18 (scripts); MAL-04 row refreshed to the shipped truth — the live checkout pin is v7.0.1 `3d3c42e5aac5ba805825da76410c181273ba90b1` and the old v6.1.0 `d23441a4…` is named only as the retired predecessor rotated away by dc91e02. Docs-only; the stale inline comment at test.yml:22 (verdict INFO-1) stays report-only — workflows are outside this step's lock scope. Legend ↔ citation census verified both directions (every cited ID has a row; no orphan rows).
+- Decomposed the metadata provider into transport/scoring/mapping collaborators, keeping the public surface and every reflection-pinned seam as a delegating contract (phlix-myanimelist-049).

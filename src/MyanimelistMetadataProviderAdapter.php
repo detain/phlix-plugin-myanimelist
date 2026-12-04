@@ -63,6 +63,12 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
     public const SOURCE_NAME = 'myanimelist';
 
     /**
+     * Candidate count returned when the caller asks for the multi-candidate
+     * seam with `$options['candidates'] === true` (phlix-myanimelist-012).
+     */
+    public const SEARCH_CANDIDATES_DEFAULT = 10;
+
+    /**
      * The wrapped MAL provider that owns the HTTP session and lookup logic.
      */
     private MyanimelistMetadataProvider $provider;
@@ -82,7 +88,10 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
      * then returns it as a single best-match result in the host's expected
      * shape. Every candidate MAL returns is scored against all of its titles
      * (exact > prefix > contains, incl. alternative titles); we return the
-     * single best-scoring match, not MAL's top-ranked row.
+     * single best-scoring match, not MAL's top-ranked row. Callers wanting
+     * the full ranked choice set (phlix-myanimelist-012) pass
+     * `$options['candidates']` and receive every floor-clearing candidate,
+     * best first, each carrying its `score`.
      *
      * COST, honestly: this is a TWO-HOP path — the ID search and the details
      * enrichment are two sequential rate-limited requests (finding -050), so
@@ -91,16 +100,32 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
      * Duplicate concurrent lookups of the same URL coalesce through the
      * provider's single-flight map (phlix-myanimelist-005), but the two
      * DISTINCT hops of one search never merge — that is MAL's API shape.
+     * The search hop may itself turn up to the provider's page budget
+     * (phlix-myanimelist-012): `paging.next` walks issue one slot-priced
+     * request per page, so the honest worst case is page-turns + 1 details
+     * slots; exact and single-page answers keep the plain 2-slot cost.
      *
      * @param string               $query   Search query (e.g. anime title).
-     * @param array<string, mixed> $options Search options (year/language); unused
-     *                                       by MAL but accepted for contract parity.
+     * @param array<string, mixed> $options Search options (year/language) —
+     *                                       unused by MAL but accepted for
+     *                                       contract parity; `candidates`
+     *                                       (true or int > 1) opts into the
+     *                                       ranked multi-candidate seam (see
+     *                                       {@see findCandidatesByTitle()} on
+     *                                       the provider, phlix-myanimelist-012).
      *
-     * @return array<int, array{id: string, title: string, overview?: string, poster_path?: string}>
-     *         Zero or one search result.
+     * @return array<int, array{id: string, title: string, score?: int, overview?: string, poster_path?: string}>
+     *         Zero or one search result by default; ranked best-first with a
+     *         `score` per row when `candidates` is set (head row enriched
+     *         exactly like the default result).
      */
     public function search(string $query, array $options = []): array
     {
+        $candidateLimit = self::candidateLimit($options);
+        if ($candidateLimit !== null) {
+            return $this->searchCandidates($query, $candidateLimit);
+        }
+
         $malId = $this->provider->findIdByTitle($query);
         if ($malId === null) {
             return [];
@@ -141,6 +166,85 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
         }
 
         return [$result];
+    }
+
+    /**
+     * Candidate window requested through `$options['candidates']`, if any.
+     *
+     * The seam is strictly opt-in: every value other than `true` or an int
+     * > 1 keeps today's single-result contract, so existing host callers
+     * never observe a shape change (phlix-myanimelist-012).
+     *
+     * @param array<string, mixed> $options Caller options.
+     *
+     * @return int|null Requested candidate count, or null for the default path.
+     */
+    private static function candidateLimit(array $options): ?int
+    {
+        $value = $options['candidates'] ?? null;
+
+        if ($value === true) {
+            return self::SEARCH_CANDIDATES_DEFAULT;
+        }
+
+        if (is_int($value) && $value > 1) {
+            return $value;
+        }
+
+        return null;
+    }
+
+    /**
+     * Ranked candidates in host row shape, head row enriched.
+     *
+     * The head pays the details hop exactly like the default path (same two
+     * hops, no extra wire cost); runner-up rows carry MAL's own advertised
+     * title plus the scorer's `score`, so a host UI can weigh the choice
+     * instead of receiving a single silent winner.
+     *
+     * @param string $query Search query (e.g. anime title).
+     * @param int    $limit Upper bound on returned rows.
+     *
+     * @return list<array{id: string, title: string, score: int, overview?: string, poster_path?: string}>
+     */
+    private function searchCandidates(string $query, int $limit): array
+    {
+        $candidates = $this->provider->findCandidatesByTitle($query, $limit);
+        if ($candidates === []) {
+            return [];
+        }
+
+        $head = $candidates[0];
+        $details = $this->provider->fetchAnimeMetadata($head['id']);
+
+        $result = [
+            'id'    => (string) $head['id'],
+            'title' => $head['title'] !== ''
+                ? $head['title']
+                : self::stringOr($details['title'] ?? null, $query),
+            'score' => $head['score'],
+        ];
+
+        $overview = $details['overview'] ?? null;
+        if (is_string($overview) && $overview !== '') {
+            $result['overview'] = $overview;
+        }
+
+        $poster = $details['poster_url'] ?? null;
+        if (is_string($poster) && $poster !== '') {
+            $result['poster_path'] = $poster;
+        }
+
+        $rows = [$result];
+        foreach (array_slice($candidates, 1) as $candidate) {
+            $rows[] = [
+                'id'    => (string) $candidate['id'],
+                'title' => $candidate['title'],
+                'score' => $candidate['score'],
+            ];
+        }
+
+        return $rows;
     }
 
     /**

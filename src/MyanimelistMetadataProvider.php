@@ -107,7 +107,9 @@ use Workerman\Timer;
  * Every request carries the `X-MAL-CLIENT-ID: <client_id>` header and
  * identifies itself with the `User-Agent: phlix-plugin-myanimelist/<version>
  * (+https://github.com/detain/phlix-plugin-myanimelist)` attribution header.
- * Search: `GET /anime?q=<query>&limit=10`.
+ * Search: `GET /anime?q=<query>&limit=100`, following `paging.next` within a
+ * small page budget so exact matches ranked below the first page are still
+ * reachable (phlix-myanimelist-012).
  * Details: `GET /anime/{id}?fields=...`.
  *
  * @see https://myanimelist.net/apiconfig/references/api/v2
@@ -133,9 +135,38 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private const CLIENT_ID_HEADER = 'X-MAL-CLIENT-ID';
 
     /**
-     * Maximum number of search results to request per query.
+     * Maximum number of search results to request per page.
+     *
+     * MAL caps the `limit` query parameter at 100. The old value of 10 meant
+     * every lookup was wire-truncated to the top-10 popularity page, so an
+     * exact-title match ranked 11th or lower simply never reached the scorer
+     * (phlix-myanimelist-012). Requesting the full window costs nothing
+     * extra — it is still one slot on the 1/s limiter — and page turns
+     * below {@see SEARCH_MAX_PAGES} cover the remainder.
      */
-    private const SEARCH_LIMIT = 10;
+    private const SEARCH_LIMIT = 100;
+
+    /**
+     * How many search pages one lookup may follow via `paging.next`.
+     *
+     * Budget, not ambition: the answer to a well-formed query almost always
+     * sits in the first 200 popularity-ranked rows, while MAL's own paging
+     * is unbounded. The cap also bounds hostile payloads — a malicious or
+     * looping `paging.next` chain stops after this many wire requests
+     * (each one still consuming a 1/s limiter slot).
+     */
+    private const SEARCH_MAX_PAGES = 3;
+
+    /**
+     * Score reported for an exact (case-insensitive) title match through
+     * the candidates seam ({@see findCandidatesByTitle()}).
+     *
+     * The scorer itself signals exactness with the -1 sentinel (it predates
+     * the seam and must keep its `?int` contract); the seam surfaces real
+     * integers, and 1000 sits strictly above every band (800/600 minus the
+     * length delta), so exact rows always sort first.
+     */
+    private const EXACT_CANDIDATE_SCORE = 1000;
 
     /**
      * Minimum byte length of a query the live search door accepts.
@@ -926,8 +957,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
     /**
      * @param string               $query   Free-text anime title.
-     * @param array<string, mixed> $options Optional hints (ignored by MAL).
-     * @return list<array{id: non-empty-string, title: string, overview?: string, poster_path?: string}>
+     * @param array<string, mixed> $options Optional hints — `candidates` is
+     *     honored by the adapter (scored multi-candidate mode, see
+     *     {@see MyanimelistMetadataProviderAdapter::search()}); other keys are ignored.
+     * @return list<array{id: non-empty-string, title: string, overview?: string, poster_path?: string, score?: int}>
      */
     public function search(string $query, array $options = []): array
     {
@@ -937,13 +970,16 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             if (!is_string($id) || $id === '') {
                 continue; // a usable external id is mandatory for the host triad
             }
-            /** @var array{id: non-empty-string, title: string, overview?: string, poster_path?: string} $entry */
+            /** @var array{id: non-empty-string, title: string, overview?: string, poster_path?: string, score?: int} $entry */
             $entry = ['id' => $id, 'title' => (string) ($row['title'] ?? '')];
             if (isset($row['overview']) && is_string($row['overview'])) {
                 $entry['overview'] = $row['overview'];
             }
             if (isset($row['poster_path']) && is_string($row['poster_path'])) {
                 $entry['poster_path'] = $row['poster_path'];
+            }
+            if (isset($row['score']) && is_int($row['score'])) {
+                $entry['score'] = $row['score'];
             }
             $results[] = $entry;
         }
@@ -1043,6 +1079,41 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         // Use the existing private implementation
         return $this->findIdByTitleInternal($trimmed);
+    }
+
+    /**
+     * Public seam: scored search candidates instead of a single winner.
+     *
+     * The single-winner contract of {@see findIdByTitle()} erased the
+     * candidate choice entirely (phlix-myanimelist-012): callers got the
+     * top-scoring MAL row or nothing, with no way to weigh runner-ups.
+     * This method exposes the ranked list — every candidate that cleared
+     * the {@see MIN_MATCH_SCORE} floor, ordered best first, exact titles
+     * carrying {@see EXACT_CANDIDATE_SCORE}. Page turns follow
+     * `paging.next` under the same {@see SEARCH_MAX_PAGES} budget as the
+     * default path, so a rank-11+ exact match leads the list here too.
+     *
+     * The door guards mirror {@see findIdByTitle()} exactly: disabled
+     * instance, empty query, or sub-floor query length all yield `[]`.
+     * Default callers are untouched — this is a new opt-in path.
+     *
+     * @param string $title      Anime title to search for.
+     * @param int    $maxResults Upper bound on returned candidates.
+     *
+     * @return list<array{id: int, title: string, score: int}> Ranked best-first.
+     */
+    public function findCandidatesByTitle(string $title, int $maxResults): array
+    {
+        if ($maxResults < 1 || $this->disabled) {
+            return [];
+        }
+
+        $trimmed = trim($title);
+        if ($trimmed === '' || strlen($trimmed) < self::MIN_QUERY_LENGTH_BYTES) {
+            return [];
+        }
+
+        return array_slice($this->searchRankedCandidates($trimmed), 0, $maxResults);
     }
 
     /**
@@ -2133,89 +2204,156 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     /**
      * Internal: find a MAL anime ID by title via the search endpoint.
      *
-     * Uses scored matching against all available titles (main + English +
-     * Japanese + synonyms) to select the best candidate, rather than blindly
-     * returning the first MAL search result.
+     * Thin wrapper over {@see searchRankedCandidates()}: the single-winner
+     * answer is the head of the ranked list. Scoring (all available titles:
+     * main + English + Japanese + synonyms, exact > prefix > contains) and
+     * the {@see MIN_MATCH_SCORE} boundary table live on
+     * {@see scoreSearchResults()}, which the page walk delegates to.
      *
-     * Scoring algorithm (exact > prefix > contains, best candidate wins):
-     * - Exact match (case-insensitive): return immediately (highest confidence)
-     * - Prefix match (query starts title): score = 800 - |query_len - title_len|
-     * - Contains match (query inside title): score = 600 - |query_len - title_len|
-     *
-     * @param string $title Anime title to search for.
+     * @param string $title Anime title to search for (already door-guarded).
      *
      * @return int|null Best-scoring MAL anime ID, or null if no match found.
      */
     private function findIdByTitleInternal(string $title): ?int
     {
-        $url = self::API_BASE . '/anime?q=' . rawurlencode($title)
-            . '&limit=' . self::SEARCH_LIMIT . '&fields=id,title,alternative_titles';
+        $ranked = $this->searchRankedCandidates($title);
 
-        $response = $this->httpGetJson($url);
-        if ($response === null) {
-            return null;
-        }
-
-        return $this->scoreSearchResults($response, $title);
+        return $ranked === [] ? null : $ranked[0]['id'];
     }
 
     /**
-     * Score each search result against all its titles and return the best match.
+     * Walk the search pages and return every floor-clearing candidate.
      *
-     * MAL search returns results ranked by popularity, which may not correspond
-     * to the user's intent when querying by a subtitle, short name, or
-     * alternative title. This method evaluates every candidate across all of its
-     * available titles (main, English, Japanese, synonyms) using the
-     * exact/prefix/contains scoring algorithm:
+     * The wire contract (phlix-myanimelist-012): MAL ranks by popularity and
+     * caps `limit` at {@see SEARCH_LIMIT}, so an exact-title match ranked 11th
+     * or lower used to be truncated away before the scorer ever saw it, and
+     * `paging.next` was ignored entirely. This walks page 1 through at most
+     * {@see SEARCH_MAX_PAGES} pages (following server-advertised `paging.next`
+     * links, host-pinned via {@see nextPageUrl()}) and merges every
+     * floor-clearing row into one score-ranked list, best first; an exact
+     * match short-circuits further paging because no band can outrank it.
      *
-     * - Exact match (case-insensitive): return immediately (highest confidence)
-     * - Prefix match (query starts title): score = 800 - |query_len - title_len|
-     * - Contains match (query inside title): score = 600 - |query_len - title_len|
+     * Page turns are still ordinary {@see httpGetJson()} calls, so each
+     * consumes exactly one slot of the 1/s limiter and each honors the
+     * transport's failure semantics: a null page (error or no body) ends the
+     * walk with whatever earlier pages produced.
      *
-     * Best-match floor (phlix-myanimelist-011) — the boundary table. Bands
-     * subtract only the length delta from 800/600, so ANY positive score
-     * used to win; the floor gates both doors and every band:
+     * @param string $title Anime title to search for (already door-guarded).
      *
-     * | trimmed query < 2 bytes  | refused at the live door        |
-     * |                          | ({@see findIdByTitle()}) — the  |
-     * |                          | mirrored extractAnimeName()     |
-     * |                          | guard; 'g' would otherwise      |
-     * |                          | score 783 vs "Ghost in the      |
-     * |                          | Shell" via the prefix band.     |
-     * | exact title match        | immediate winner, floor-exempt. |
-     * | prefix / reverse-prefix  | accepted at >= 580 (needs a     |
-     * |                          | 220-char delta to fail — no     |
-     * |                          | realistic title is that far).   |
-     * | contains / rev-contains  | accepted at >= 580: title must  |
-     * |                          | stay within 20 chars of the     |
-     * |                          | query; deep junk ('gto' inside  |
-     * |                          | a 28-char title, 600-25=575)    |
-     * |                          | now returns null.               |
-     * | best score < 580         | null — no confident match.      |
+     * @return list<array{id: int, title: string, score: int}> Ranked best-first.
+     */
+    private function searchRankedCandidates(string $title): array
+    {
+        $url = self::API_BASE . '/anime?q=' . rawurlencode($title)
+            . '&limit=' . self::SEARCH_LIMIT . '&fields=id,title,alternative_titles';
+        $visited = [$url => true];
+        /** @var array<int, array{id: int, title: string, score: int}> $map */
+        $map = [];
+
+        for ($page = 1; $page <= self::SEARCH_MAX_PAGES; $page++) {
+            $response = $this->httpGetJson($url);
+            if ($response === null) {
+                break;
+            }
+
+            $scored = $this->scoreSearchPage($response, $title);
+            $exact = $scored['exact'];
+            $rows = $scored['rows'];
+            foreach ($rows as $row) {
+                $id = $row['id'];
+                // First wire occurrence wins; a cross-page repeat is the same
+                // advertisement of the same entry, and ties keep wire order
+                // because usort is stable since PHP 8.0.
+                $map[$id] ??= $row;
+            }
+
+            if ($exact !== null) {
+                $map[$exact['id']] = $exact;
+                // An exact match dominates every band — paging further could
+                // only reorder rows beneath it, so stop on the wire.
+                break;
+            }
+
+            $next = $this->nextPageUrl($response);
+            if ($next === null || isset($visited[$next])) {
+                // Absent, off-host, malformed, or looping: honest stop.
+                break;
+            }
+            $visited[$next] = true;
+            $url = $next;
+        }
+
+        $ranked = array_values($map);
+        usort($ranked, static fn (array $a, array $b): int => $b['score'] <=> $a['score']);
+
+        return $ranked;
+    }
+
+    /**
+     * Extract the next-page URL a search response advertises, if trustworthy.
      *
-     * {@see MIN_QUERY_LENGTH_BYTES} and {@see MIN_MATCH_SCORE} are the two
-     * halves of this floor; 2-char legitimate titles and synonyms (e.g. the
-     * "CB" reverse-prefix at 790) sit far above both lines.
-     *
-     * Response shape: `{ "data": [ { "node": { "id", "title", "alternative_titles": {en, ja, synonyms} } }, ... ] }`.
+     * `paging.next` is remote-controlled bytes, and every follow inherits the
+     * `X-MAL-CLIENT-ID` header — so it is accepted only as an absolute https
+     * URL on the pinned API host. This mirrors the transport's
+     * `allow_redirects = false` posture and the scheme allowlist of
+     * phlix-myanimelist-022: a hostile or misconfigured payload can never
+     * turn a page turn into a client-id leak to another origin.
      *
      * @param array<string, mixed> $response Decoded search JSON from MAL.
-     * @param string              $query    Original search query (user intent).
      *
-     * @return int|null Highest-scoring MAL ID, or null when no candidate matches.
+     * @return string|null Absolute on-host next URL, or null to stop paging.
      */
-    private function scoreSearchResults(array $response, string $query): ?int
+    private function nextPageUrl(array $response): ?string
+    {
+        $paging = $response['paging'] ?? null;
+        if (!is_array($paging)) {
+            return null;
+        }
+
+        $next = $paging['next'] ?? null;
+        if (!is_string($next) || $next === '') {
+            return null;
+        }
+
+        $parts = parse_url($next);
+        if (
+            !is_array($parts)
+            || ($parts['scheme'] ?? null) !== 'https'
+            || ($parts['host'] ?? null) !== self::API_HOST
+        ) {
+            $this->logger?->debug(
+                'MAL paging.next refused (off-host or non-https): ' . $this->scrubForLog($next)
+            );
+
+            return null;
+        }
+
+        return $next;
+    }
+
+    /**
+     * Score one search page: the exact winner (first one) and floor-clearing rows.
+     *
+     * @param array<string, mixed> $response Decoded search JSON from MAL.
+     * @param string               $query    Original search query (user intent).
+     *
+     * @return array{
+     *     exact: array{id: int, title: string, score: int}|null,
+     *     rows: list<array{id: int, title: string, score: int}>
+     * }
+     */
+    private function scoreSearchPage(array $response, string $query): array
     {
         $data = $response['data'] ?? null;
         if (!is_array($data) || $data === []) {
-            return null;
+            return ['exact' => null, 'rows' => []];
         }
 
         $queryLower = mb_strtolower($query, 'UTF-8');
         $queryLen = mb_strlen($queryLower, 'UTF-8');
 
-        $bestId = null;
-        $bestScore = -1;
+        $exact = null;
+        $rows = [];
 
         foreach ($data as $entry) {
             if (!is_array($entry)) {
@@ -2262,20 +2400,104 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             // Score this candidate's titles
             $candidateScore = $this->scoreCandidateTitles($titles, $queryLower, $queryLen);
 
+            // Advertised title for the seam (a malformed node may lack one —
+            // the string-gated main title, never a mixed cast).
+            $nodeTitle = isset($node['title']) && is_string($node['title']) ? $node['title'] : '';
+
             if ($candidateScore === -1) {
-                // Exact match found — return immediately
-                return $id;
+                // Exact match found — first one wins outright (legacy
+                // short-circuit semantics), while the walk continues so the
+                // candidates seam still sees this page's runner-up rows.
+                $exact ??= [
+                    'id' => $id,
+                    'title' => $nodeTitle,
+                    'score' => self::EXACT_CANDIDATE_SCORE,
+                ];
+                continue;
             }
 
-            if ($candidateScore > $bestScore) {
-                $bestScore = $candidateScore;
-                $bestId = $id;
+            // Floor half (phlix-myanimelist-011): keep only a confident
+            // score, not "any positive score" — see the boundary table on
+            // {@see scoreSearchResults()}.
+            if ($candidateScore >= self::MIN_MATCH_SCORE) {
+                $rows[] = [
+                    'id' => $id,
+                    'title' => $nodeTitle,
+                    'score' => $candidateScore,
+                ];
             }
         }
 
-        // Floor half (phlix-myanimelist-011): accept only a confident score,
-        // not "any positive score" — see the boundary table above.
-        return $bestScore >= self::MIN_MATCH_SCORE ? $bestId : null;
+        return ['exact' => $exact, 'rows' => $rows];
+    }
+
+    /**
+     * Score each search result against all its titles and return the best match.
+     *
+     * MAL search returns results ranked by popularity, which may not correspond
+     * to the user's intent when querying by a subtitle, short name, or
+     * alternative title. This method evaluates every candidate across all of its
+     * available titles (main, English, Japanese, synonyms) using the
+     * exact/prefix/contains scoring algorithm:
+     *
+     * - Exact match (case-insensitive): return immediately (highest confidence)
+     * - Prefix match (query starts title): score = 800 - |query_len - title_len|
+     * - Contains match (query inside title): score = 600 - |query_len - title_len|
+     *
+     * Best-match floor (phlix-myanimelist-011) — the boundary table. Bands
+     * subtract only the length delta from 800/600, so ANY positive score
+     * used to win; the floor gates both doors and every band:
+     *
+     * | trimmed query < 2 bytes  | refused at the live door        |
+     * |                          | ({@see findIdByTitle()}) — the  |
+     * |                          | mirrored extractAnimeName()     |
+     * |                          | guard; 'g' would otherwise      |
+     * |                          | score 783 vs "Ghost in the      |
+     * |                          | Shell" via the prefix band.     |
+     * | exact title match        | immediate winner, floor-exempt. |
+     * | prefix / reverse-prefix  | accepted at >= 580 (needs a     |
+     * |                          | 220-char delta to fail — no     |
+     * |                          | realistic title is that far).   |
+     * | contains / rev-contains  | accepted at >= 580: title must  |
+     * |                          | stay within 20 chars of the     |
+     * |                          | query; deep junk ('gto' inside  |
+     * |                          | a 28-char title, 600-25=575)    |
+     * |                          | now returns null.               |
+     * | best score < 580         | null — no confident match.      |
+     *
+     * {@see MIN_QUERY_LENGTH_BYTES} and {@see MIN_MATCH_SCORE} are the two
+     * halves of this floor; 2-char legitimate titles and synonyms (e.g. the
+     * "CB" reverse-prefix at 790) sit far above both lines.
+     *
+     * The node walk lives on {@see scoreSearchPage()}; this method is the
+     * single-response scorer (and the `?int` contract the unit tests pin).
+     * The live search path reaches the same policy through
+     * {@see searchRankedCandidates()}, which applies it across pages.
+     *
+     * Response shape: `{ "data": [ { "node": { "id", "title", "alternative_titles": {en, ja, synonyms} } }, ... ] }`.
+     *
+     * @internal Test seam (PG-177 family): the single-response scorer stays
+     *           reachable for the boundary-table pins below; production reads
+     *           the same policy through {@see scoreSearchPage()} inside the
+     *           page walk. Protected, not private, because the live path no
+     *           longer calls it — this method's callers are the pins.
+     *
+     * @param array<string, mixed> $response Decoded search JSON from MAL.
+     * @param string              $query    Original search query (user intent).
+     *
+     * @return int|null Highest-scoring MAL ID, or null when no candidate matches.
+     */
+    protected function scoreSearchResults(array $response, string $query): ?int
+    {
+        $page = $this->scoreSearchPage($response, $query);
+        if ($page['exact'] !== null) {
+            return $page['exact']['id'];
+        }
+
+        $rows = $page['rows'];
+        usort($rows, static fn (array $a, array $b): int => $b['score'] <=> $a['score']);
+
+        return $rows === [] ? null : $rows[0]['id'];
     }
 
     /**

@@ -30,7 +30,8 @@ use Workerman\Http\Response;
  * caller and populates `getDetails()`.
  *
  * PG-177: `httpGetJson()` is the provider's deliberate protected
- * test-override seam — the only protected method on the class — so this
+ * test-override seam — with the pinned scorer `scoreSearchResults()` the only
+ * other protected method on the class — so this
  * suite reaches it through {@see self::makeDriver()}'s anonymous subclass,
  * which overrides the seam in place rather than widening visibility in a
  * named wrapper. Genuinely-private collaborators
@@ -2207,5 +2208,445 @@ final class MyanimelistTransportTest extends TestCase
         $this->assertIsArray($observed->options);
         $this->assertArrayHasKey('success', $observed->options, 'outside a coroutine the request must carry its callbacks (phlix-myanimelist-001 fallback posture)');
         $this->assertArrayHasKey('error', $observed->options);
+    }
+
+    // -------------------------------------------------------------------------
+    // phlix-myanimelist-012: search window (limit=100), paging.next walk,
+    // page budget, and the scored candidates seam
+    // -------------------------------------------------------------------------
+
+    /**
+     * Wire-faithful page-turn harness: a synchronous fake client that records
+     * every requested URL and serves decoded page bodies keyed by URL needle
+     * (first insertion-order match wins, like {@see self::makeProvider()}).
+     *
+     * The window simulation is what makes these fixtures PROVE the old miss:
+     * MAL truncates `data` to the requested `limit` ON THE WIRE, so under the
+     * old limit=10 request an 11th-ranked row never reached the scorer at all
+     * — the slice happens here, in the transport stand-in, not in the code
+     * under test. The fake clock is fixed at 1000.0 with no-op sleeps, so the
+     * limiter's reserved-slot state ({@see self::lastRequestTimestampOf()})
+     * counts page turns deterministically.
+     *
+     * @param array<string, array<string, mixed>> $pages    bodies keyed by URL needle
+     * @param \stdClass                           $counters ->requests (int), ->urls (list<string>)
+     */
+    private function makePagingProvider(array $pages, \stdClass $counters): MyanimelistMetadataProvider
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $fakeClient = new class ($pages, $counters) extends Client {
+            /** @param array<string, array<string, mixed>> $pages */
+            public function __construct(private array $pages, private \stdClass $counters)
+            {
+                // Deliberately skip parent::__construct(): the real ctor builds
+                // a ConnectionPool + coroutine Channel that need a running loop.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->counters->requests++;
+                $this->counters->urls[] = $url;
+
+                foreach ($this->pages as $needle => $body) {
+                    if (str_contains($url, $needle)) {
+                        $json = json_encode($this->window($body, $url));
+                        ($options['success'])(new Response(200, [], $json === false ? '{}' : $json));
+                        return null;
+                    }
+                }
+
+                if (isset($options['error'])) {
+                    ($options['error'])(new \RuntimeException('no stub for ' . $url));
+                }
+
+                return null;
+            }
+
+            /**
+             * MAL's real limit semantics: only the first `limit` data rows are
+             * ever present in the response body.
+             *
+             * @param array<string, mixed> $body
+             * @return array<string, mixed>
+             */
+            private function window(array $body, string $url): array
+            {
+                if (preg_match('/[&?]limit=(\d+)/', $url, $m) === 1 && is_array($body['data'] ?? null)) {
+                    $body['data'] = array_slice($body['data'], 0, max(0, (int) $m[1]));
+                }
+
+                return $body;
+            }
+        };
+
+        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($provider, $fakeClient);
+
+        $provider->setClockForTest(static fn (): float => 1000.0);
+        $provider->setTimerSleepForTest(static function (float $s): void {
+        });
+        $provider->setWaitTickForTest(static function (): void {
+        });
+
+        return $provider;
+    }
+
+    /**
+     * Read the declared page budget from the class constant — the pin follows
+     * the constant instead of restating a magic number (PG-173 pattern).
+     */
+    private function searchMaxPages(): int
+    {
+        $cap = (new \ReflectionClass(MyanimelistMetadataProvider::class))
+            ->getConstant('SEARCH_MAX_PAGES');
+        $this->assertIsInt($cap, 'the provider must declare an int SEARCH_MAX_PAGES budget');
+
+        return $cap;
+    }
+
+    /**
+     * A row the floor rejects: 'ghost' matches only by deep contains and the
+     * length delta pushes the score under MIN_MATCH_SCORE (561). It must not
+     * START with the query, or the prefix band would clear the floor.
+     */
+    private function junkNode(int $id, string $title = 'Marathon Ghost Broadcast Schedule Extra Long'): array
+    {
+        return ['node' => ['id' => $id, 'title' => $title]];
+    }
+
+    /**
+     * The wire window (phlix-myanimelist-012): a lookup must request MAL's
+     * full 100-row page, and an exact match sitting at rank 11 — a row the
+     * old limit=10 request truncated away ON THE WIRE before the scorer ever
+     * ran — must be found by the default single-winner door.
+     */
+    public function test_search_window_requests_the_full_hundred_row_page(): void
+    {
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $nodes = [];
+        for ($i = 1; $i <= 10; $i++) {
+            $nodes[] = $this->junkNode(900 + $i, 'Popular Long-Running Franchise Season ' . $i . ' Extra');
+        }
+        $nodes[] = ['node' => ['id' => 1011, 'title' => 'Ghost']];
+
+        $provider = $this->makePagingProvider(
+            ['q=Ghost' => ['data' => $nodes]],
+            $counters
+        );
+
+        $this->assertSame(1011, $provider->findIdByTitle('Ghost'));
+        $this->assertSame(1, $counters->requests, 'a single-window answer must not page further');
+        $this->assertStringContainsString('&limit=100&', $counters->urls[0]);
+    }
+
+    /**
+     * An exact match beyond the first window is reached by following the
+     * server-advertised paging.next link — the old code stopped at page 1 and
+     * returned null (every page-1 row failed the floor), so this is RED
+     * before the fix by construction.
+     */
+    public function test_exact_match_beyond_the_first_window_is_found_via_paging_next(): void
+    {
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $next = 'https://api.myanimelist.net/v2/anime?q=Ghost&limit=100&offset=100&fields=id,title,alternative_titles';
+
+        $provider = $this->makePagingProvider([
+            'offset=100' => ['data' => [['node' => ['id' => 1011, 'title' => 'Ghost']]]],
+            'q=Ghost' => [
+                'data' => [$this->junkNode(901), $this->junkNode(902)],
+                'paging' => ['next' => $next],
+            ],
+        ], $counters);
+
+        $this->assertSame(1011, $provider->findIdByTitle('Ghost'));
+        $this->assertSame(2, $counters->requests);
+        $this->assertSame($next, $counters->urls[1], 'the follow must be the advertised URL verbatim');
+    }
+
+    /** The paging.next chain shape shared by the budget walks. */
+    private function loopPageUrl(int $offset): string
+    {
+        return 'https://api.myanimelist.net/v2/anime?q=Loop&limit=100&offset='
+            . $offset . '&fields=id';
+    }
+
+    /**
+     * A forever-fresh paging chain must stop at the declared page budget —
+     * never burn slots chasing a hostile (or simply deep) pagination walk.
+     */
+    public function test_paging_walk_stops_at_the_declared_page_budget(): void
+    {
+        $cap = $this->searchMaxPages();
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $pages = [];
+        for ($i = 1; $i <= $cap; $i++) {
+            $offset = $i * 100;
+            $pages['offset=' . $offset] = [
+                'data' => [$this->junkNode(900 + $i)],
+                'paging' => ['next' => $this->loopPageUrl($offset + 100)],
+            ];
+        }
+        // Insertion order matters: the offset needles must win before the
+        // q=Loop needle, whose match text also appears in every follow URL.
+        $pages['q=Loop'] = [
+            'data' => [$this->junkNode(901)],
+            'paging' => ['next' => $this->loopPageUrl(100)],
+        ];
+
+        $provider = $this->makePagingProvider($pages, $counters);
+
+        $this->assertNull($provider->findIdByTitle('Loop'), 'junk floors to null like always');
+        $this->assertSame($cap, $counters->requests, 'exactly the declared page budget may be walked');
+        foreach ($counters->urls as $url) {
+            $this->assertStringNotContainsString(
+                'offset=' . ($cap * 100),
+                $url,
+                'the budget must not be exceeded by even one page'
+            );
+        }
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function hostileNextUrls(): array
+    {
+        return [
+            'foreign host' => ['https://evil.example.com/v2/anime?q=Ghost&limit=100&offset=100'],
+            'https downgrade' => ['http://api.myanimelist.net/v2/anime?q=Ghost&limit=100&offset=100'],
+            'relative url' => ['/v2/anime?q=Ghost&limit=100&offset=100'],
+        ];
+    }
+
+    /**
+     * paging.next is remote-controlled bytes and every follow carries the
+     * X-MAL-CLIENT-ID header: off-host, scheme-downgraded, or relative links
+     * must never be requested (mirrors the allow_redirects=0 and
+     * phlix-myanimelist-022 scheme postures).
+     */
+    #[DataProvider('hostileNextUrls')]
+    public function test_hostile_paging_next_is_never_followed(string $next): void
+    {
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $provider = $this->makePagingProvider([
+            'q=Ghost' => [
+                'data' => [$this->junkNode(901)],
+                'paging' => ['next' => $next],
+            ],
+        ], $counters);
+
+        $this->assertNull($provider->findIdByTitle('Ghost'));
+        $this->assertSame(1, $counters->requests, 'a refused next must not touch the wire');
+        $this->assertStringNotContainsString('evil.example.com', implode('|', $counters->urls));
+        $this->assertStringNotContainsString('http://', $counters->urls[0]);
+    }
+
+    /**
+     * A paging.next that points back at a URL already walked must stop the
+     * walk instead of re-requesting (the visited-set guard).
+     */
+    public function test_self_referential_paging_next_stops_without_re_requesting(): void
+    {
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $self = 'https://api.myanimelist.net/v2/anime?q=Ghost&limit=100&fields=id,title,alternative_titles';
+
+        $provider = $this->makePagingProvider([
+            'q=Ghost' => [
+                'data' => [$this->junkNode(901)],
+                'paging' => ['next' => $self],
+            ],
+        ], $counters);
+
+        $this->assertNull($provider->findIdByTitle('Ghost'));
+        $this->assertSame(1, $counters->requests);
+        $this->assertSame($self, $counters->urls[0]);
+    }
+
+    /**
+     * Every page turn is a real httpGetJson call: the 1/s limiter must charge
+     * one reserved slot per page (the budget walk must NOT look free).
+     */
+    public function test_every_page_turn_reserves_its_rate_limiter_slot(): void
+    {
+        $cap = $this->searchMaxPages();
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $pages = [];
+        for ($i = 1; $i <= $cap; $i++) {
+            $pages['offset=' . ($i * 100)] = [
+                'data' => [$this->junkNode(900 + $i)],
+                'paging' => ['next' => $this->loopPageUrl(($i + 1) * 100)],
+            ];
+        }
+        $pages['q=Loop'] = [
+            'data' => [$this->junkNode(901)],
+            'paging' => ['next' => $this->loopPageUrl(100)],
+        ];
+
+        $provider = $this->makePagingProvider($pages, $counters);
+        $provider->findIdByTitle('Loop');
+
+        $interval = (new \ReflectionClass(MyanimelistMetadataProvider::class))
+            ->getConstant('RATE_LIMIT_INTERVAL_SEC');
+        $this->assertIsFloat($interval);
+
+        $this->assertSame($cap, $counters->requests);
+        $this->assertEqualsWithDelta(
+            1000.0 + ($cap - 1) * $interval,
+            $this->lastRequestTimestampOf($provider),
+            0.001,
+            'each page turn must push the reserved-slot deadline by one interval'
+        );
+    }
+
+    /**
+     * The candidates seam: every floor-clearing row, ranked best-first with
+     * its score — exact (1000) > prefix (787) > contains (591) — while the
+     * below-floor junk row is absent. The old zero-or-one contract made this
+     * choice set unobservable; default callers keep the single-result shape.
+     */
+    public function test_candidates_seam_returns_ranked_scored_candidates(): void
+    {
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $provider = $this->makePagingProvider(['q=Ghost' => ['data' => [
+            ['node' => ['id' => 1, 'title' => 'Ghost']],
+            ['node' => ['id' => 2, 'title' => 'Ghost in the Shell']],
+            ['node' => ['id' => 3, 'title' => 'The Ghost Room']],
+            $this->junkNode(4),
+        ]]], $counters);
+
+        $candidates = $provider->findCandidatesByTitle('Ghost', 10);
+
+        $this->assertSame(
+            [
+                ['id' => 1, 'title' => 'Ghost', 'score' => 1000],
+                ['id' => 2, 'title' => 'Ghost in the Shell', 'score' => 787],
+                ['id' => 3, 'title' => 'The Ghost Room', 'score' => 591],
+            ],
+            $candidates
+        );
+        $this->assertCount(2, $provider->findCandidatesByTitle('Ghost', 2), 'the slice binds');
+        $this->assertSame(
+            1,
+            $counters->requests,
+            'an exact match short-circuits paging; the repeat reads the transport cache'
+        );
+    }
+
+    /**
+     * Seam guards: the maxResults slice binds, and every door guard of
+     * findIdByTitle() mirrors (sub-floor count, empty, sub-floor length,
+     * disabled latch) — the guards all fire without touching transport.
+     */
+    public function test_candidates_seam_honours_door_guards(): void
+    {
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $provider = $this->makePagingProvider(['q=Ghost' => ['data' => [
+            ['node' => ['id' => 1, 'title' => 'Ghost']],
+        ]]], $counters);
+
+        $this->assertSame([], $provider->findCandidatesByTitle('Ghost', 0));
+        $this->assertSame([], $provider->findCandidatesByTitle('', 5));
+        $this->assertSame([], $provider->findCandidatesByTitle(' g ', 5));
+
+        $provider->onDisable();
+        $this->assertSame([], $provider->findCandidatesByTitle('Ghost', 5));
+        $this->assertSame(0, $counters->requests, 'guarded seam calls must not touch transport');
+    }
+
+    /**
+     * Default callers see today's shape (one row, no score key); candidates
+     * mode returns the ranked rows through the SAME adapter path with the
+     * head enriched exactly like the default result — the runner-up rows
+     * carry MAL's advertised title plus the scorer's score and nothing else.
+     * Non-opt-in values (false, 1, junk) keep the default path.
+     */
+    public function test_candidates_option_flows_through_search_and_defaults_stay_untouched(): void
+    {
+        $detail = json_encode([
+            'id' => 1,
+            'title' => 'Ghost',
+            'main_picture' => ['large' => 'https://cdn.myanimelist.net/poster-l.jpg'],
+            'synopsis' => 'A haunted shell.',
+            'media_type' => 'tv',
+        ]) ?: '{}';
+
+        $pages = ['q=Ghost' => ['data' => [
+            ['node' => ['id' => 1, 'title' => 'Ghost']],
+            ['node' => ['id' => 2, 'title' => 'Ghost in the Shell']],
+            ['node' => ['id' => 3, 'title' => 'The Ghost Room']],
+        ]], '/anime/1?' => json_decode($detail, true) ?: []];
+
+        // The default path and the seam share one fixture set; separate
+        // provider instances keep the transport cache from shortening the
+        // second flow's request count.
+        $defaultCounters = new \stdClass();
+        $defaultCounters->requests = 0;
+        $defaultCounters->urls = [];
+        $defaultProvider = $this->makePagingProvider($pages, $defaultCounters);
+
+        $default = $defaultProvider->search('Ghost');
+        $this->assertCount(1, $default);
+        $this->assertSame(
+            ['id', 'title', 'overview', 'poster_path'],
+            array_keys($default[0]),
+            'the default row shape is frozen'
+        );
+        $this->assertSame('1', $default[0]['id']);
+
+        $candidateCounters = new \stdClass();
+        $candidateCounters->requests = 0;
+        $candidateCounters->urls = [];
+        $candidateProvider = $this->makePagingProvider($pages, $candidateCounters);
+
+        $candidates = $candidateProvider->search('Ghost', ['candidates' => true]);
+        $this->assertCount(3, $candidates);
+        $this->assertSame(['id', 'title', 'overview', 'poster_path', 'score'], array_keys($candidates[0]));
+        $this->assertSame(1000, $candidates[0]['score']);
+        $this->assertSame('Ghost', $candidates[0]['title']);
+        $this->assertSame('A haunted shell.', $candidates[0]['overview']);
+        $this->assertSame(['id', 'title', 'score'], array_keys($candidates[1]));
+        $this->assertSame('2', $candidates[1]['id']);
+        $this->assertSame(787, $candidates[1]['score']);
+        $this->assertSame(591, $candidates[2]['score']);
+        $this->assertSame(2, $candidateCounters->requests, 'candidates add zero extra hops: one search + one details');
+
+        $notOptInCounters = new \stdClass();
+        $notOptInCounters->requests = 0;
+        $notOptInCounters->urls = [];
+        $notOptInProvider = $this->makePagingProvider($pages, $notOptInCounters);
+
+        foreach ([['candidates' => false], ['candidates' => 1], ['candidates' => 'yes'], []] as $options) {
+            $rows = $notOptInProvider->search('Ghost', $options);
+            $this->assertCount(1, $rows, 'non-opt-in candidates values keep the single-result contract');
+            $this->assertArrayNotHasKey('score', $rows[0]);
+        }
     }
 }

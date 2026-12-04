@@ -345,7 +345,7 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         // mis-keyed revival now throws from the harness instead of degrading
         // through registerWithMetadataManager's catch-and-log).
         $provider = $this->makeProviderWithProbe([
-            'https://api.myanimelist.net/v2/anime?q=test&limit=10&fields=id,title,alternative_titles'
+            'https://api.myanimelist.net/v2/anime?q=test&limit=100&fields=id,title,alternative_titles'
                 => ['data' => [['node' => ['id' => 1]]]],
         ]);
         $ref = new \ReflectionMethod($provider, 'registerWithMetadataManager');
@@ -382,7 +382,7 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
     public function test_public_bridge_find_id_by_title(): void
     {
         $provider = $this->makeProviderWithProbe([
-            'https://api.myanimelist.net/v2/anime?q=Trigun&limit=10' => [
+            'https://api.myanimelist.net/v2/anime?q=Trigun&limit=100' => [
                 'data' => [['node' => ['id' => 42, 'title' => 'Trigun']]],
             ],
         ]);

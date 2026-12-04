@@ -78,29 +78,58 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
     /**
      * Search MAL for anime matching a free-text query (e.g. a series title).
      *
-     * Resolves the query to a MAL ID via the wrapped provider's search path,
-     * then returns it as a single best-match result in the host's expected
-     * shape. Every candidate MAL returns is scored against all of its titles
-     * (exact > prefix > contains, incl. alternative titles); we return the
-     * single best-scoring match, not MAL's top-ranked row.
+     * Default shape (no `candidates` option): resolve the query to a MAL ID
+     * via the wrapped provider's page-walked search path, then return it as a
+     * single best-match result in the host's expected shape. Every candidate
+     * MAL returns is scored against all of its titles (exact > prefix >
+     * contains, incl. alternative titles); we return the single best-scoring
+     * match, not MAL's top-ranked row.
      *
-     * COST, honestly: this is a TWO-HOP path — the ID search and the details
-     * enrichment are two sequential rate-limited requests (finding -050), so
-     * one title lookup costs up to 2 limiter slots and ~2 s of limiter
-     * pacing per worker: the effective ceiling for search is 2×1/s, not 1/s.
-     * Duplicate concurrent lookups of the same URL coalesce through the
-     * provider's single-flight map (phlix-myanimelist-005), but the two
-     * DISTINCT hops of one search never merge — that is MAL's API shape.
+     * COST, honestly: the default is a TWO-HOP path — the ID search (which
+     * may itself walk up to the provider's page budget) and the details
+     * enrichment are sequential rate-limited requests (finding -050), so one
+     * title lookup costs one limiter slot per search page plus one for the
+     * details hop (worst case page-budget + 1 slots): the effective ceiling
+     * is page-budget+1 × 1/s, not 1/s. Duplicate concurrent lookups of the
+     * same URL coalesce through the provider's single-flight map
+     * (phlix-myanimelist-005), but the DISTINCT hops of one search never
+     * merge — that is MAL's API shape.
+     *
+     * CANDIDATES SEAM (phlix-myanimelist-012): when `$options['candidates']`
+     * is `true` or a positive (digit-)int, the reply instead becomes the
+     * ranked scored list — entries `{id, title, score}` best-first, capped
+     * (true → provider maximum; int → that many, capped at the provider
+     * maximum). This serves manual-match UIs that need a choice, not one
+     * opaque argmax. The candidate path is ONE hop: it does not enrich via
+     * the details endpoint (N candidates would cost N more rate-limited
+     * hops), and the search payload already carries the titles it lists.
+     * Other option keys (year/language) stay unused for contract parity.
      *
      * @param string               $query   Search query (e.g. anime title).
-     * @param array<string, mixed> $options Search options (year/language); unused
-     *                                       by MAL but accepted for contract parity.
+     * @param array<string, mixed> $options Search options; `candidates`
+     *                                       selects the ranked list (see
+     *                                       above), all others unused.
      *
-     * @return array<int, array{id: string, title: string, overview?: string, poster_path?: string}>
-     *         Zero or one search result.
+     * @return array<int, array{id: string, title: string, overview?: string, poster_path?: string, score?: int}>
+     *         Zero or one enriched result by default; a ranked scored list
+     *         (possibly several entries) when `candidates` is set.
      */
     public function search(string $query, array $options = []): array
     {
+        $candidateLimit = self::candidateLimit($options);
+        if ($candidateLimit !== null) {
+            $ranked = [];
+            foreach ($this->provider->findCandidatesByTitle($query, $candidateLimit) as $candidate) {
+                $ranked[] = [
+                    'id' => (string) $candidate['id'],
+                    'title' => $candidate['title'],
+                    'score' => $candidate['score'],
+                ];
+            }
+
+            return $ranked;
+        }
+
         $malId = $this->provider->findIdByTitle($query);
         if ($malId === null) {
             return [];
@@ -141,6 +170,37 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
         }
 
         return [$result];
+    }
+
+    /**
+     * Interpret the `candidates` search option as a candidate-list cap.
+     *
+     * `true` asks for the provider maximum; a positive int (or its decimal
+     * string) asks for that many, clamped to the provider maximum; anything
+     * else — absent, false, zero, negative, non-numeric — means "no
+     * candidates", and the caller gets today's zero-or-one enriched shape.
+     *
+     * @param array<string, mixed> $options Raw caller options.
+     *
+     * @return int|null Candidate cap, or null for the default top-1 path.
+     */
+    private static function candidateLimit(array $options): ?int
+    {
+        $raw = $options['candidates'] ?? null;
+
+        if ($raw === true) {
+            return MyanimelistMetadataProvider::MAX_SEARCH_CANDIDATES;
+        }
+
+        $limit = is_int($raw) || (is_string($raw) && ctype_digit($raw))
+            ? (int) $raw
+            : 0;
+
+        if ($limit <= 0) {
+            return null;
+        }
+
+        return min($limit, MyanimelistMetadataProvider::MAX_SEARCH_CANDIDATES);
     }
 
     /**

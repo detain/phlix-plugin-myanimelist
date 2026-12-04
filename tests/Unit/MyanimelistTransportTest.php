@@ -13,6 +13,7 @@ namespace Phlix\Myanimelist\Tests\Unit;
 
 use PHPUnit\Framework\Attributes\DataProvider;
 use Phlix\Myanimelist\MyanimelistMetadataProvider;
+use Phlix\Myanimelist\MyanimelistMetadataProviderAdapter;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
 use Workerman\Http\Client;
@@ -2207,5 +2208,275 @@ final class MyanimelistTransportTest extends TestCase
         $this->assertIsArray($observed->options);
         $this->assertArrayHasKey('success', $observed->options, 'outside a coroutine the request must carry its callbacks (phlix-myanimelist-001 fallback posture)');
         $this->assertArrayHasKey('error', $observed->options);
+    }
+
+    // -------------------------------------------------------------------------
+    // phlix-myanimelist-012: search page size, paging.next walk, candidates seam
+    // -------------------------------------------------------------------------
+
+    /**
+     * Acceptance (a): the search request must ask MAL for 100 entries per page
+     * (the old limit=10 hard-cut the pool to the top-10 by popularity), and an
+     * exact title ranked below that historical cut must be found. The stub is
+     * keyed on the literal 'limit=100': a provider still sending limit=10 would
+     * miss every stub and return null, reddening this test by itself.
+     */
+    public function test_search_asks_for_100_entries_and_finds_an_exact_below_the_old_top_ten_cut(): void
+    {
+        $entries = [];
+        for ($i = 1; $i <= 11; $i++) {
+            $entries[] = ['node' => ['id' => $i, 'title' => 'Entry ' . $i, 'alternative_titles' => ['synonyms' => []]]];
+        }
+
+        $entries[] = ['node' => ['id' => 12, 'title' => 'Vinland Saga', 'alternative_titles' => ['synonyms' => []]]];
+
+        $provider = $this->makeProvider([
+            'limit=100' => new Response(200, [], json_encode(['data' => $entries]) ?: '{}'),
+        ]);
+
+        $this->assertSame(
+            12,
+            $provider->findIdByTitle('Vinland Saga'),
+            'an exact title at position 12 of the page must resolve (phlix-myanimelist-012)'
+        );
+    }
+
+    /**
+     * Acceptance (b): the walk must follow the same-host paging.next link — an
+     * exact match that only surfaces on page 2 is found with exactly two
+     * search requests (page 2's stub is keyed on 'offset=100', inserted first
+     * because its URL also contains the broad '/v2/anime?q=' needle).
+     */
+    public function test_paging_walk_finds_an_exact_match_beyond_page_one(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+        $base = $counters->now;
+
+        $page1 = json_encode([
+            'data' => [
+                ['node' => ['id' => 31, 'title' => 'Fate/Grand Order', 'alternative_titles' => ['synonyms' => []]]],
+                ['node' => ['id' => 32, 'title' => 'Fate/stay night', 'alternative_titles' => ['synonyms' => []]]],
+            ],
+            'paging' => ['next' => 'https://api.myanimelist.net/v2/anime?q=Fate&limit=100&offset=100'],
+        ]) ?: '{}';
+        $page2 = json_encode([
+            'data' => [
+                ['node' => ['id' => 42, 'title' => 'Fate', 'alternative_titles' => ['synonyms' => []]]],
+            ],
+        ]) ?: '{}';
+
+        $provider = $this->makeFiberProvider([
+            'offset=100' => new Response(200, [], $page2),
+            '/v2/anime?q=' => new Response(200, [], $page1),
+        ], $counters);
+
+        $lookup = new \Fiber(static fn (): ?int => $provider->findIdByTitle('Fate'));
+        $this->driveUntilDone([$lookup], $counters);
+
+        $this->assertSame(42, $lookup->getReturn(), 'the page-2 exact must outrank the page-1 prefix bands (phlix-myanimelist-012)');
+        $this->assertSame(2, $counters->requests, 'the exact short-circuit must end the walk after the page that carried it');
+        $this->assertSame($base + 1.0, $this->lastRequestTimestampOf($provider));
+        $this->assertSame(1, $counters->slots);
+    }
+
+    /**
+     * Acceptance (b) cap: a chain whose paging.next links never run out must
+     * be cut at MAX_SEARCH_PAGES (3). Page 3 advertises an offset=300 link to
+     * an exact match that may only ever be fetched by a broken (uncapped)
+     * walk — requests staying at 3 and the return staying the page-3 prefix
+     * winner pins the budget.
+     */
+    public function test_page_budget_stops_the_paging_chain_at_three_pages(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+        $base = $counters->now;
+
+        $page = static function (int $id, string $title, int $offset): string {
+            return json_encode([
+                'data' => [
+                    ['node' => ['id' => $id, 'title' => $title, 'alternative_titles' => ['synonyms' => []]]],
+                ],
+                'paging' => ['next' => 'https://api.myanimelist.net/v2/anime?q=Fate&limit=100&offset=' . $offset],
+            ]) ?: '{}';
+        };
+
+        $provider = $this->makeFiberProvider([
+            'offset=100' => new Response(200, [], $page(32, 'Fate/stay night', 200)),
+            'offset=200' => new Response(200, [], $page(33, 'Fate/Zero', 300)),
+            'offset=300' => new Response(200, [], $page(99, 'Fate', 400)),
+            '/v2/anime?q=' => new Response(200, [], $page(31, 'Fate/Grand Order', 100)),
+        ], $counters);
+
+        $lookup = new \Fiber(static fn (): ?int => $provider->findIdByTitle('Fate'));
+        $this->driveUntilDone([$lookup], $counters);
+
+        $this->assertSame(3, $counters->requests, 'the walk must stop at the 3-page budget even though page 3 still advertises a next link (phlix-myanimelist-012)');
+        $this->assertSame(33, $lookup->getReturn(), 'the best scored page-1..3 candidate wins; the capped-away page-4 exact must not appear');
+        $this->assertSame($base + 2.0, $this->lastRequestTimestampOf($provider));
+        $this->assertSame(2, $counters->slots);
+    }
+
+    /**
+     * Host pin: a paging.next link pointing off the API host must be refused
+     * — the X-MAL-CLIENT-ID header may never travel to another origin (same
+     * law family as the redirect refusal). The evil stub carries an exact
+     * match: if the walker ever followed it, requests would pass 1 and the
+     * return would flip to id 99.
+     */
+    public function test_off_host_paging_next_link_is_refused(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+
+        $page1 = json_encode([
+            'data' => [
+                ['node' => ['id' => 7, 'title' => 'Fate/stay night', 'alternative_titles' => ['synonyms' => []]]],
+            ],
+            'paging' => ['next' => 'https://evil.example.com/v2/anime?q=Fate&offset=100'],
+        ]) ?: '{}';
+        $evil = json_encode([
+            'data' => [
+                ['node' => ['id' => 99, 'title' => 'Fate', 'alternative_titles' => ['synonyms' => []]]],
+            ],
+        ]) ?: '{}';
+
+        $provider = $this->makeFiberProvider([
+            'evil.example.com' => new Response(200, [], $evil),
+            '/v2/anime?q=' => new Response(200, [], $page1),
+        ], $counters);
+
+        $lookup = new \Fiber(static fn (): ?int => $provider->findIdByTitle('Fate'));
+        $this->driveUntilDone([$lookup], $counters);
+
+        $this->assertSame(1, $counters->requests, 'an off-host paging.next must never be fetched (phlix-myanimelist-012 host pin)');
+        $this->assertSame(7, $lookup->getReturn(), 'the single-page prefix candidate stands when the off-host link is refused');
+    }
+
+    /**
+     * Acceptance (c): the adapter search() gains a `candidates` option that
+     * returns the ranked scored list in ONE request (no per-candidate details
+     * hop — the '/v2/anime/6?' stub below is a sentinel: any candidate-path
+     * details fetch would surface its synopsis, which these rows must not
+     * carry). Without the option, callers keep today's enriched zero-or-one
+     * shape untouched.
+     */
+    public function test_candidates_seam_returns_ranked_scored_rows_and_the_default_shape_is_unchanged(): void
+    {
+        $page = json_encode([
+            'data' => [
+                ['node' => ['id' => 5, 'title' => 'Fate/stay night', 'alternative_titles' => ['synonyms' => []]]],
+                ['node' => ['id' => 6, 'title' => 'Fate', 'alternative_titles' => ['synonyms' => []]]],
+                ['node' => ['id' => 7, 'title' => 'Fate/Grand Order', 'alternative_titles' => ['synonyms' => []]]],
+            ],
+        ]) ?: '{}';
+        $detail = json_encode([
+            'id' => 6,
+            'title' => 'Fate',
+            'main_picture' => ['large' => 'https://cdn.myanimelist.net/fate.jpg'],
+            'synopsis' => 'SENTINEL — a details hop belongs to the top-1 path only',
+            'media_type' => 'tv',
+        ]) ?: '{}';
+
+        $provider = $this->makeProvider([
+            '/v2/anime/6?' => new Response(200, [], $detail),
+            '/v2/anime?q=' => new Response(200, [], $page),
+        ]);
+        $adapter = new MyanimelistMetadataProviderAdapter($provider);
+
+        $rows = $adapter->search('Fate', ['candidates' => true]);
+        $this->assertSame([
+            ['id' => '6', 'title' => 'Fate', 'score' => 1000],
+            ['id' => '5', 'title' => 'Fate/stay night', 'score' => 789],
+            ['id' => '7', 'title' => 'Fate/Grand Order', 'score' => 788],
+        ], $rows, 'candidates=true must yield the full ranked list, exact first, ids as strings, band scores descending');
+
+        $capped = $adapter->search('Fate', ['candidates' => 2]);
+        $this->assertCount(2, $capped, 'an integer candidates option caps the list');
+        $this->assertSame('6', $capped[0]['id']);
+
+        $widened = $adapter->search('Fate', ['candidates' => 99]);
+        $this->assertCount(3, $widened, 'a request above the seam cap is clamped, never erroring');
+
+        $asText = $adapter->search('Fate', ['candidates' => '99']);
+        $this->assertCount(3, $asText, 'a digit-string candidates option is accepted');
+
+        $fallback = $adapter->search('Fate', ['candidates' => false]);
+        $this->assertCount(1, $fallback, 'candidates=false (and 0/garbage) must fall through to the top-1 path');
+        $this->assertSame('SENTINEL — a details hop belongs to the top-1 path only', $fallback[0]['overview'] ?? null);
+        $this->assertArrayNotHasKey('score', $fallback[0], 'the top-1 shape carries no score key');
+
+        $default = $adapter->search('Fate');
+        $this->assertSame($fallback, $default, 'a no-options caller sees exactly today\'s enriched top-1 row');
+
+        $viaInterface = $provider->search('Fate', ['candidates' => true]);
+        $this->assertSame(1000, $viaInterface[0]['score'] ?? null, 'the MetadataSourceInterface search() must carry the score through');
+    }
+
+    /**
+     * Acceptance (d): every hop in the walk — each search page AND the
+     * details enrichment — reserves its own 1/s slot: a 2-page walk that lands
+     * the exact on page 2 costs 3 requests, 2 limiter sleeps and pushes the
+     * reserved-slot state two full intervals.
+     */
+    public function test_every_page_turn_and_the_details_hop_reserve_their_own_rate_limiter_slot(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+        $base = $counters->now;
+
+        $page1 = json_encode([
+            'data' => [
+                ['node' => ['id' => 5, 'title' => 'Fate/stay night', 'alternative_titles' => ['synonyms' => []]]],
+            ],
+            'paging' => ['next' => 'https://api.myanimelist.net/v2/anime?q=Fate&limit=100&offset=100'],
+        ]) ?: '{}';
+        $page2 = json_encode([
+            'data' => [
+                ['node' => ['id' => 6, 'title' => 'Fate', 'alternative_titles' => ['synonyms' => []]]],
+            ],
+        ]) ?: '{}';
+        $detail = json_encode([
+            'id' => 6,
+            'title' => 'Fate',
+            'main_picture' => ['large' => 'https://cdn.myanimelist.net/fate.jpg'],
+            'synopsis' => 'A boy finds a sword...',
+            'media_type' => 'tv',
+        ]) ?: '{}';
+
+        $provider = $this->makeFiberProvider([
+            'offset=100' => new Response(200, [], $page2),
+            '/v2/anime/6?' => new Response(200, [], $detail),
+            '/v2/anime?q=' => new Response(200, [], $page1),
+        ], $counters);
+
+        $search = new \Fiber(static fn (): array => $provider->search('Fate'));
+        $this->driveUntilDone([$search], $counters);
+
+        $this->assertSame(3, $counters->requests, 'two search pages plus the details hop');
+        $this->assertSame(2, $counters->slots, 'each hop behind the first must sleep a full limiter interval (phlix-myanimelist-012 slot pin)');
+        $this->assertSame($base + 2.0, $this->lastRequestTimestampOf($provider));
+        $result = $search->getReturn();
+        $this->assertSame('A boy finds a sword...', $result[0]['overview'] ?? null, 'the walk must still deliver the enriched top-1 row');
+    }
+
+    /**
+     * The candidates door shares findIdByTitle's guards: a one-character query
+     * is refused WITHOUT any transport (counters prove zero requests), so the
+     * seam cannot be used to spam MAL with short queries.
+     */
+    public function test_find_candidates_by_title_refuses_queries_below_the_length_floor_without_a_request(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+
+        $provider = $this->makeFiberProvider([], $counters);
+
+        $door = new \Fiber(static fn (): array => $provider->findCandidatesByTitle('g', 5));
+        $this->driveUntilDone([$door], $counters);
+
+        $this->assertSame([], $door->getReturn());
+        $this->assertSame(0, $counters->requests, 'the length floor must refuse before the limiter, not after a round trip');
     }
 }

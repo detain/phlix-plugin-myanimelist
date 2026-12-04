@@ -13,7 +13,8 @@ namespace Phlix\Myanimelist\Tests\Unit;
 
 use PHPUnit\Framework\Attributes\DataProvider;
 use Phlix\Myanimelist\MyanimelistMetadataProvider;
-use Phlix\Myanimelist\MyanimelistMetadataProviderAdapter;
+use Phlix\Myanimelist\MyanimelistTransport;
+use Phlix\Myanimelist\MyanimelistScorer;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
 use Workerman\Http\Client;
@@ -31,7 +32,8 @@ use Workerman\Http\Response;
  * caller and populates `getDetails()`.
  *
  * PG-177: `httpGetJson()` is the provider's deliberate protected
- * test-override seam — the only protected method on the class — so this
+ * test-override seam — with the pinned scorer `scoreSearchResults()` the only
+ * other protected method on the class — so this
  * suite reaches it through {@see self::makeDriver()}'s anonymous subclass,
  * which overrides the seam in place rather than widening visibility in a
  * named wrapper. Genuinely-private collaborators
@@ -44,6 +46,20 @@ use Workerman\Http\Response;
  */
 final class MyanimelistTransportTest extends TestCase
 {
+
+    /**
+     * The transport collaborator behind a provider instance; request state
+     * lives on MyanimelistTransport since the S-myanimelist-23
+     * decomposition.
+     */
+    private function transportOf(MyanimelistMetadataProvider $provider): MyanimelistTransport
+    {
+        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'transport');
+        $prop->setAccessible(true);
+
+        return $prop->getValue($provider);
+    }
+
     /**
      * Build a provider whose HTTP client is a fake that fires the `success`
      * callback synchronously with a canned {@see Response} chosen by matching
@@ -56,9 +72,9 @@ final class MyanimelistTransportTest extends TestCase
      * {@see self::makeDriver()}, which overrides the protected httpGetJson
      * seam in place so tests drive the real transport without
      * reflection-by-string (PG-177). The timing closures go
-     * through the @internal seams (PG-178); only the private-parent
-     * `httpClient` injection below still reflects MyanimelistMetadataProvider
-     * itself.
+     * through the @internal seams (PG-178); the `httpClient` injection
+     * below reflects the MyanimelistTransport collaborator behind the
+     * provider (transportOf(); S-myanimelist-23).
      */
     private function makeProvider(array $responses): MyanimelistMetadataProvider
     {
@@ -91,11 +107,11 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         // No-op the rate-limit sleep and the cooperative-wait tick so the test
         // neither blocks nor depends on an event loop (the fake client resolves
@@ -278,9 +294,9 @@ final class MyanimelistTransportTest extends TestCase
         $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
         $this->assertNull($result);
 
-        $ref = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'retryAfterUntil');
+        $ref = new \ReflectionProperty(MyanimelistTransport::class, 'retryAfterUntil');
         $ref->setAccessible(true);
-        $this->assertGreaterThan(0.0, $ref->getValue($provider), 'Retry-After back-off was not recorded');
+        $this->assertGreaterThan(0.0, $ref->getValue($this->transportOf($provider)), 'Retry-After back-off was not recorded');
     }
 
     /**
@@ -302,10 +318,10 @@ final class MyanimelistTransportTest extends TestCase
 
         $provider = $this->makeDriver(['client_id' => 'test-id']);
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
         });
@@ -334,10 +350,10 @@ final class MyanimelistTransportTest extends TestCase
 
         $provider = $this->makeDriver(['client_id' => 'test-id']);
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
         });
@@ -370,10 +386,10 @@ final class MyanimelistTransportTest extends TestCase
 
         $provider = $this->makeDriver(['client_id' => 'test-id']);
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         // Timing closures go through the visible test seams (PG-178);
         // httpClient stays reflection-injected — it is not a timing closure.
@@ -420,7 +436,7 @@ final class MyanimelistTransportTest extends TestCase
         foreach ([[], ['use_ssl_verification' => false], ['use_ssl_verification' => true]] as $extra) {
             $provider = $this->makeDriver(['client_id' => 'test-id'] + $extra);
 
-            $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+            $ref = new \ReflectionClass(MyanimelistTransport::class);
             $httpClient = $ref->getProperty('httpClient');
             $httpClient->setAccessible(true);
 
@@ -443,7 +459,7 @@ final class MyanimelistTransportTest extends TestCase
                 }
             };
 
-            $httpClient->setValue($provider, $fakeClient);
+            $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
             $provider->setTimerSleepForTest(static function (float $s): void {
             });
@@ -519,10 +535,10 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
         });
@@ -577,10 +593,10 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
         });
@@ -814,7 +830,7 @@ final class MyanimelistTransportTest extends TestCase
      */
     public function test_user_agent_version_is_coupled_to_plugin_json(): void
     {
-        $userAgent = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getConstant('USER_AGENT');
+        $userAgent = (new \ReflectionClass(MyanimelistTransport::class))->getConstant('USER_AGENT');
         $this->assertIsString($userAgent);
 
         $manifestPath = dirname(__DIR__, 2) . '/plugin.json';
@@ -840,13 +856,13 @@ final class MyanimelistTransportTest extends TestCase
      */
     public function test_tls_posture_is_resolved_at_constructor_boundary(): void
     {
-        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'verifyTls');
+        $prop = new \ReflectionProperty(MyanimelistTransport::class, 'verifyTls');
         $prop->setAccessible(true);
 
-        $this->assertTrue($prop->getValue($this->makeDriver(['client_id' => 'test-id'])));
-        $this->assertFalse($prop->getValue($this->makeDriver(
+        $this->assertTrue($prop->getValue($this->transportOf($this->makeDriver(['client_id' => 'test-id']))));
+        $this->assertFalse($prop->getValue($this->transportOf($this->makeDriver(
             ['client_id' => 'test-id', 'use_ssl_verification' => false]
-        )));
+        ))));
         $this->assertFalse(
             (new \ReflectionClass(MyanimelistMetadataProvider::class))->hasProperty('settings'),
             'the raw settings array must not be retained for later re-reads'
@@ -979,10 +995,10 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
         });
@@ -1089,11 +1105,11 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setClockForTest(static function () use (&$now): float {
             return $now;
@@ -1142,7 +1158,7 @@ final class MyanimelistTransportTest extends TestCase
         // is exactly 0s old (freshness needs no wall clock — S-myanimelist-03).
         $provider->setClockForTest(static fn(): float => 1000.0);
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $cacheProp = $ref->getProperty('cache');
         $cacheProp->setAccessible(true);
 
@@ -1150,12 +1166,12 @@ final class MyanimelistTransportTest extends TestCase
         for ($i = 0; $i < 512; $i++) {
             $seed['seed-' . $i] = [['seed' => $i], 1000.0];
         }
-        $cacheProp->setValue($provider, $seed);
+        $cacheProp->setValue($this->transportOf($provider), $seed);
 
         $provider->httpGetJson('https://api.myanimelist.net/v2/anime/7');
 
         /** @var array<string, array{0: array<string, mixed>, 1: float}> $cache */
-        $cache = $cacheProp->getValue($provider);
+        $cache = $cacheProp->getValue($this->transportOf($provider));
         $this->assertCount(512, $cache);
         $this->assertArrayNotHasKey('seed-0', $cache);
         $this->assertArrayHasKey('seed-511', $cache);
@@ -1188,11 +1204,11 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
         });
@@ -1311,11 +1327,11 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         // Vector 1: synchronous throw from request().
         $provider->setLogger($logger);
@@ -1495,7 +1511,7 @@ final class MyanimelistTransportTest extends TestCase
      */
     private function maxResponseBytes(): int
     {
-        $cap = (new \ReflectionClass(MyanimelistMetadataProvider::class))
+        $cap = (new \ReflectionClass(MyanimelistTransport::class))
             ->getConstant('MAX_RESPONSE_BYTES');
         $this->assertIsInt($cap, 'the provider must declare an int MAX_RESPONSE_BYTES cap');
 
@@ -1510,11 +1526,11 @@ final class MyanimelistTransportTest extends TestCase
      */
     private function cacheOf(MyanimelistMetadataProvider $provider): array
     {
-        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'cache');
+        $prop = new \ReflectionProperty(MyanimelistTransport::class, 'cache');
         $prop->setAccessible(true);
 
         /** @var array<string, mixed> $cache */
-        $cache = $prop->getValue($provider);
+        $cache = $prop->getValue($this->transportOf($provider));
 
         return $cache;
     }
@@ -1702,11 +1718,11 @@ final class MyanimelistTransportTest extends TestCase
 
     private function retryAfterUntil(MyanimelistMetadataProvider $provider): float
     {
-        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'retryAfterUntil');
+        $prop = new \ReflectionProperty(MyanimelistTransport::class, 'retryAfterUntil');
         $prop->setAccessible(true);
 
         /** @var float $value */
-        $value = $prop->getValue($provider);
+        $value = $prop->getValue($this->transportOf($provider));
 
         return $value;
     }
@@ -1799,11 +1815,11 @@ final class MyanimelistTransportTest extends TestCase
         $counters->slots = 0;
         $counters->transport = $fakeClient;
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setClockForTest(static function () use ($counters): float {
             return $counters->now;
@@ -1870,11 +1886,11 @@ final class MyanimelistTransportTest extends TestCase
      */
     private function lastRequestTimestampOf(MyanimelistMetadataProvider $provider): float
     {
-        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'lastRequestTimestamp');
+        $prop = new \ReflectionProperty(MyanimelistTransport::class, 'lastRequestTimestamp');
         $prop->setAccessible(true);
 
         /** @var float $value */
-        $value = $prop->getValue($provider);
+        $value = $prop->getValue($this->transportOf($provider));
 
         return $value;
     }
@@ -1997,10 +2013,10 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $ticks = 0;
         $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
@@ -2053,10 +2069,10 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $ticks = 0;
         $logger = new class extends AbstractLogger {
@@ -2114,10 +2130,10 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $ticks = 0;
         $logger = new class extends AbstractLogger {
@@ -2180,10 +2196,10 @@ final class MyanimelistTransportTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $ticks = 0;
         $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
@@ -2211,272 +2227,442 @@ final class MyanimelistTransportTest extends TestCase
     }
 
     // -------------------------------------------------------------------------
-    // phlix-myanimelist-012: search page size, paging.next walk, candidates seam
+    // phlix-myanimelist-012: search window (limit=100), paging.next walk,
+    // page budget, and the scored candidates seam
     // -------------------------------------------------------------------------
 
     /**
-     * Acceptance (a): the search request must ask MAL for 100 entries per page
-     * (the old limit=10 hard-cut the pool to the top-10 by popularity), and an
-     * exact title ranked below that historical cut must be found. The stub is
-     * keyed on the literal 'limit=100': a provider still sending limit=10 would
-     * miss every stub and return null, reddening this test by itself.
+     * Wire-faithful page-turn harness: a synchronous fake client that records
+     * every requested URL and serves decoded page bodies keyed by URL needle
+     * (first insertion-order match wins, like {@see self::makeProvider()}).
+     *
+     * The window simulation is what makes these fixtures PROVE the old miss:
+     * MAL truncates `data` to the requested `limit` ON THE WIRE, so under the
+     * old limit=10 request an 11th-ranked row never reached the scorer at all
+     * — the slice happens here, in the transport stand-in, not in the code
+     * under test. The fake clock is fixed at 1000.0 with no-op sleeps, so the
+     * limiter's reserved-slot state ({@see self::lastRequestTimestampOf()})
+     * counts page turns deterministically.
+     *
+     * @param array<string, array<string, mixed>> $pages    bodies keyed by URL needle
+     * @param \stdClass                           $counters ->requests (int), ->urls (list<string>)
      */
-    public function test_search_asks_for_100_entries_and_finds_an_exact_below_the_old_top_ten_cut(): void
+    private function makePagingProvider(array $pages, \stdClass $counters): MyanimelistMetadataProvider
     {
-        $entries = [];
-        for ($i = 1; $i <= 11; $i++) {
-            $entries[] = ['node' => ['id' => $i, 'title' => 'Entry ' . $i, 'alternative_titles' => ['synonyms' => []]]];
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $fakeClient = new class ($pages, $counters) extends Client {
+            /** @param array<string, array<string, mixed>> $pages */
+            public function __construct(private array $pages, private \stdClass $counters)
+            {
+                // Deliberately skip parent::__construct(): the real ctor builds
+                // a ConnectionPool + coroutine Channel that need a running loop.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->counters->requests++;
+                $this->counters->urls[] = $url;
+
+                foreach ($this->pages as $needle => $body) {
+                    if (str_contains($url, $needle)) {
+                        $json = json_encode($this->window($body, $url));
+                        ($options['success'])(new Response(200, [], $json === false ? '{}' : $json));
+                        return null;
+                    }
+                }
+
+                if (isset($options['error'])) {
+                    ($options['error'])(new \RuntimeException('no stub for ' . $url));
+                }
+
+                return null;
+            }
+
+            /**
+             * MAL's real limit semantics: only the first `limit` data rows are
+             * ever present in the response body.
+             *
+             * @param array<string, mixed> $body
+             * @return array<string, mixed>
+             */
+            private function window(array $body, string $url): array
+            {
+                if (preg_match('/[&?]limit=(\d+)/', $url, $m) === 1 && is_array($body['data'] ?? null)) {
+                    $body['data'] = array_slice($body['data'], 0, max(0, (int) $m[1]));
+                }
+
+                return $body;
+            }
+        };
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
+
+        $provider->setClockForTest(static fn (): float => 1000.0);
+        $provider->setTimerSleepForTest(static function (float $s): void {
+        });
+        $provider->setWaitTickForTest(static function (): void {
+        });
+
+        return $provider;
+    }
+
+    /**
+     * Read the declared page budget from the class constant — the pin follows
+     * the constant instead of restating a magic number (PG-173 pattern).
+     */
+    private function searchMaxPages(): int
+    {
+        $cap = (new \ReflectionClass(MyanimelistScorer::class))
+            ->getConstant('SEARCH_MAX_PAGES');
+        $this->assertIsInt($cap, 'the scorer must declare an int SEARCH_MAX_PAGES budget');
+
+        return $cap;
+    }
+
+    /**
+     * A row the floor rejects: 'ghost' matches only by deep contains and the
+     * length delta pushes the score under MIN_MATCH_SCORE (561). It must not
+     * START with the query, or the prefix band would clear the floor.
+     */
+    private function junkNode(int $id, string $title = 'Marathon Ghost Broadcast Schedule Extra Long'): array
+    {
+        return ['node' => ['id' => $id, 'title' => $title]];
+    }
+
+    /**
+     * The wire window (phlix-myanimelist-012): a lookup must request MAL's
+     * full 100-row page, and an exact match sitting at rank 11 — a row the
+     * old limit=10 request truncated away ON THE WIRE before the scorer ever
+     * ran — must be found by the default single-winner door.
+     */
+    public function test_search_window_requests_the_full_hundred_row_page(): void
+    {
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $nodes = [];
+        for ($i = 1; $i <= 10; $i++) {
+            $nodes[] = $this->junkNode(900 + $i, 'Popular Long-Running Franchise Season ' . $i . ' Extra');
         }
+        $nodes[] = ['node' => ['id' => 1011, 'title' => 'Ghost']];
 
-        $entries[] = ['node' => ['id' => 12, 'title' => 'Vinland Saga', 'alternative_titles' => ['synonyms' => []]]];
+        $provider = $this->makePagingProvider(
+            ['q=Ghost' => ['data' => $nodes]],
+            $counters
+        );
 
-        $provider = $this->makeProvider([
-            'limit=100' => new Response(200, [], json_encode(['data' => $entries]) ?: '{}'),
-        ]);
+        $this->assertSame(1011, $provider->findIdByTitle('Ghost'));
+        $this->assertSame(1, $counters->requests, 'a single-window answer must not page further');
+        $this->assertStringContainsString('&limit=100&', $counters->urls[0]);
+    }
 
-        $this->assertSame(
-            12,
-            $provider->findIdByTitle('Vinland Saga'),
-            'an exact title at position 12 of the page must resolve (phlix-myanimelist-012)'
+    /**
+     * An exact match beyond the first window is reached by following the
+     * server-advertised paging.next link — the old code stopped at page 1 and
+     * returned null (every page-1 row failed the floor), so this is RED
+     * before the fix by construction.
+     */
+    public function test_exact_match_beyond_the_first_window_is_found_via_paging_next(): void
+    {
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $next = 'https://api.myanimelist.net/v2/anime?q=Ghost&limit=100&offset=100&fields=id,title,alternative_titles';
+
+        $provider = $this->makePagingProvider([
+            'offset=100' => ['data' => [['node' => ['id' => 1011, 'title' => 'Ghost']]]],
+            'q=Ghost' => [
+                'data' => [$this->junkNode(901), $this->junkNode(902)],
+                'paging' => ['next' => $next],
+            ],
+        ], $counters);
+
+        $this->assertSame(1011, $provider->findIdByTitle('Ghost'));
+        $this->assertSame(2, $counters->requests);
+        $this->assertSame($next, $counters->urls[1], 'the follow must be the advertised URL verbatim');
+    }
+
+    /** The paging.next chain shape shared by the budget walks. */
+    private function loopPageUrl(int $offset): string
+    {
+        return 'https://api.myanimelist.net/v2/anime?q=Loop&limit=100&offset='
+            . $offset . '&fields=id';
+    }
+
+    /**
+     * A forever-fresh paging chain must stop at the declared page budget —
+     * never burn slots chasing a hostile (or simply deep) pagination walk.
+     */
+    public function test_paging_walk_stops_at_the_declared_page_budget(): void
+    {
+        $cap = $this->searchMaxPages();
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $pages = [];
+        for ($i = 1; $i <= $cap; $i++) {
+            $offset = $i * 100;
+            $pages['offset=' . $offset] = [
+                'data' => [$this->junkNode(900 + $i)],
+                'paging' => ['next' => $this->loopPageUrl($offset + 100)],
+            ];
+        }
+        // Insertion order matters: the offset needles must win before the
+        // q=Loop needle, whose match text also appears in every follow URL.
+        $pages['q=Loop'] = [
+            'data' => [$this->junkNode(901)],
+            'paging' => ['next' => $this->loopPageUrl(100)],
+        ];
+
+        $provider = $this->makePagingProvider($pages, $counters);
+
+        $this->assertNull($provider->findIdByTitle('Loop'), 'junk floors to null like always');
+        $this->assertSame($cap, $counters->requests, 'exactly the declared page budget may be walked');
+        foreach ($counters->urls as $url) {
+            $this->assertStringNotContainsString(
+                'offset=' . ($cap * 100),
+                $url,
+                'the budget must not be exceeded by even one page'
+            );
+        }
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function hostileNextUrls(): array
+    {
+        return [
+            'foreign host' => ['https://evil.example.com/v2/anime?q=Ghost&limit=100&offset=100'],
+            'https downgrade' => ['http://api.myanimelist.net/v2/anime?q=Ghost&limit=100&offset=100'],
+            'relative url' => ['/v2/anime?q=Ghost&limit=100&offset=100'],
+        ];
+    }
+
+    /**
+     * paging.next is remote-controlled bytes and every follow carries the
+     * X-MAL-CLIENT-ID header: off-host, scheme-downgraded, or relative links
+     * must never be requested (mirrors the allow_redirects=0 and
+     * phlix-myanimelist-022 scheme postures).
+     */
+    #[DataProvider('hostileNextUrls')]
+    public function test_hostile_paging_next_is_never_followed(string $next): void
+    {
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $provider = $this->makePagingProvider([
+            'q=Ghost' => [
+                'data' => [$this->junkNode(901)],
+                'paging' => ['next' => $next],
+            ],
+        ], $counters);
+
+        $this->assertNull($provider->findIdByTitle('Ghost'));
+        $this->assertSame(1, $counters->requests, 'a refused next must not touch the wire');
+        $this->assertStringNotContainsString('evil.example.com', implode('|', $counters->urls));
+        $this->assertStringNotContainsString('http://', $counters->urls[0]);
+    }
+
+    /**
+     * A paging.next that points back at a URL already walked must stop the
+     * walk instead of re-requesting (the visited-set guard).
+     */
+    public function test_self_referential_paging_next_stops_without_re_requesting(): void
+    {
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $self = 'https://api.myanimelist.net/v2/anime?q=Ghost&limit=100&fields=id,title,alternative_titles';
+
+        $provider = $this->makePagingProvider([
+            'q=Ghost' => [
+                'data' => [$this->junkNode(901)],
+                'paging' => ['next' => $self],
+            ],
+        ], $counters);
+
+        $this->assertNull($provider->findIdByTitle('Ghost'));
+        $this->assertSame(1, $counters->requests);
+        $this->assertSame($self, $counters->urls[0]);
+    }
+
+    /**
+     * Every page turn is a real httpGetJson call: the 1/s limiter must charge
+     * one reserved slot per page (the budget walk must NOT look free).
+     */
+    public function test_every_page_turn_reserves_its_rate_limiter_slot(): void
+    {
+        $cap = $this->searchMaxPages();
+        $counters = new \stdClass();
+        $counters->requests = 0;
+        $counters->urls = [];
+
+        $pages = [];
+        for ($i = 1; $i <= $cap; $i++) {
+            $pages['offset=' . ($i * 100)] = [
+                'data' => [$this->junkNode(900 + $i)],
+                'paging' => ['next' => $this->loopPageUrl(($i + 1) * 100)],
+            ];
+        }
+        $pages['q=Loop'] = [
+            'data' => [$this->junkNode(901)],
+            'paging' => ['next' => $this->loopPageUrl(100)],
+        ];
+
+        $provider = $this->makePagingProvider($pages, $counters);
+        $provider->findIdByTitle('Loop');
+
+        $interval = (new \ReflectionClass(MyanimelistTransport::class))
+            ->getConstant('RATE_LIMIT_INTERVAL_SEC');
+        $this->assertIsFloat($interval);
+
+        $this->assertSame($cap, $counters->requests);
+        $this->assertEqualsWithDelta(
+            1000.0 + ($cap - 1) * $interval,
+            $this->lastRequestTimestampOf($provider),
+            0.001,
+            'each page turn must push the reserved-slot deadline by one interval'
         );
     }
 
     /**
-     * Acceptance (b): the walk must follow the same-host paging.next link — an
-     * exact match that only surfaces on page 2 is found with exactly two
-     * search requests (page 2's stub is keyed on 'offset=100', inserted first
-     * because its URL also contains the broad '/v2/anime?q=' needle).
+     * The candidates seam: every floor-clearing row, ranked best-first with
+     * its score — exact (1000) > prefix (787) > contains (591) — while the
+     * below-floor junk row is absent. The old zero-or-one contract made this
+     * choice set unobservable; default callers keep the single-result shape.
      */
-    public function test_paging_walk_finds_an_exact_match_beyond_page_one(): void
+    public function test_candidates_seam_returns_ranked_scored_candidates(): void
     {
         $counters = new \stdClass();
-        $counters->now = 1_760_000_000.0;
-        $base = $counters->now;
+        $counters->requests = 0;
+        $counters->urls = [];
 
-        $page1 = json_encode([
-            'data' => [
-                ['node' => ['id' => 31, 'title' => 'Fate/Grand Order', 'alternative_titles' => ['synonyms' => []]]],
-                ['node' => ['id' => 32, 'title' => 'Fate/stay night', 'alternative_titles' => ['synonyms' => []]]],
+        $provider = $this->makePagingProvider(['q=Ghost' => ['data' => [
+            ['node' => ['id' => 1, 'title' => 'Ghost']],
+            ['node' => ['id' => 2, 'title' => 'Ghost in the Shell']],
+            ['node' => ['id' => 3, 'title' => 'The Ghost Room']],
+            $this->junkNode(4),
+        ]]], $counters);
+
+        $candidates = $provider->findCandidatesByTitle('Ghost', 10);
+
+        $this->assertSame(
+            [
+                ['id' => 1, 'title' => 'Ghost', 'score' => 1000],
+                ['id' => 2, 'title' => 'Ghost in the Shell', 'score' => 787],
+                ['id' => 3, 'title' => 'The Ghost Room', 'score' => 591],
             ],
-            'paging' => ['next' => 'https://api.myanimelist.net/v2/anime?q=Fate&limit=100&offset=100'],
-        ]) ?: '{}';
-        $page2 = json_encode([
-            'data' => [
-                ['node' => ['id' => 42, 'title' => 'Fate', 'alternative_titles' => ['synonyms' => []]]],
-            ],
-        ]) ?: '{}';
-
-        $provider = $this->makeFiberProvider([
-            'offset=100' => new Response(200, [], $page2),
-            '/v2/anime?q=' => new Response(200, [], $page1),
-        ], $counters);
-
-        $lookup = new \Fiber(static fn (): ?int => $provider->findIdByTitle('Fate'));
-        $this->driveUntilDone([$lookup], $counters);
-
-        $this->assertSame(42, $lookup->getReturn(), 'the page-2 exact must outrank the page-1 prefix bands (phlix-myanimelist-012)');
-        $this->assertSame(2, $counters->requests, 'the exact short-circuit must end the walk after the page that carried it');
-        $this->assertSame($base + 1.0, $this->lastRequestTimestampOf($provider));
-        $this->assertSame(1, $counters->slots);
+            $candidates
+        );
+        $this->assertCount(2, $provider->findCandidatesByTitle('Ghost', 2), 'the slice binds');
+        $this->assertSame(
+            1,
+            $counters->requests,
+            'an exact match short-circuits paging; the repeat reads the transport cache'
+        );
     }
 
     /**
-     * Acceptance (b) cap: a chain whose paging.next links never run out must
-     * be cut at MAX_SEARCH_PAGES (3). Page 3 advertises an offset=300 link to
-     * an exact match that may only ever be fetched by a broken (uncapped)
-     * walk — requests staying at 3 and the return staying the page-3 prefix
-     * winner pins the budget.
+     * Seam guards: the maxResults slice binds, and every door guard of
+     * findIdByTitle() mirrors (sub-floor count, empty, sub-floor length,
+     * disabled latch) — the guards all fire without touching transport.
      */
-    public function test_page_budget_stops_the_paging_chain_at_three_pages(): void
+    public function test_candidates_seam_honours_door_guards(): void
     {
         $counters = new \stdClass();
-        $counters->now = 1_760_000_000.0;
-        $base = $counters->now;
+        $counters->requests = 0;
+        $counters->urls = [];
 
-        $page = static function (int $id, string $title, int $offset): string {
-            return json_encode([
-                'data' => [
-                    ['node' => ['id' => $id, 'title' => $title, 'alternative_titles' => ['synonyms' => []]]],
-                ],
-                'paging' => ['next' => 'https://api.myanimelist.net/v2/anime?q=Fate&limit=100&offset=' . $offset],
-            ]) ?: '{}';
-        };
+        $provider = $this->makePagingProvider(['q=Ghost' => ['data' => [
+            ['node' => ['id' => 1, 'title' => 'Ghost']],
+        ]]], $counters);
 
-        $provider = $this->makeFiberProvider([
-            'offset=100' => new Response(200, [], $page(32, 'Fate/stay night', 200)),
-            'offset=200' => new Response(200, [], $page(33, 'Fate/Zero', 300)),
-            'offset=300' => new Response(200, [], $page(99, 'Fate', 400)),
-            '/v2/anime?q=' => new Response(200, [], $page(31, 'Fate/Grand Order', 100)),
-        ], $counters);
+        $this->assertSame([], $provider->findCandidatesByTitle('Ghost', 0));
+        $this->assertSame([], $provider->findCandidatesByTitle('', 5));
+        $this->assertSame([], $provider->findCandidatesByTitle(' g ', 5));
 
-        $lookup = new \Fiber(static fn (): ?int => $provider->findIdByTitle('Fate'));
-        $this->driveUntilDone([$lookup], $counters);
-
-        $this->assertSame(3, $counters->requests, 'the walk must stop at the 3-page budget even though page 3 still advertises a next link (phlix-myanimelist-012)');
-        $this->assertSame(33, $lookup->getReturn(), 'the best scored page-1..3 candidate wins; the capped-away page-4 exact must not appear');
-        $this->assertSame($base + 2.0, $this->lastRequestTimestampOf($provider));
-        $this->assertSame(2, $counters->slots);
+        $provider->onDisable();
+        $this->assertSame([], $provider->findCandidatesByTitle('Ghost', 5));
+        $this->assertSame(0, $counters->requests, 'guarded seam calls must not touch transport');
     }
 
     /**
-     * Host pin: a paging.next link pointing off the API host must be refused
-     * — the X-MAL-CLIENT-ID header may never travel to another origin (same
-     * law family as the redirect refusal). The evil stub carries an exact
-     * match: if the walker ever followed it, requests would pass 1 and the
-     * return would flip to id 99.
+     * Default callers see today's shape (one row, no score key); candidates
+     * mode returns the ranked rows through the SAME adapter path with the
+     * head enriched exactly like the default result — the runner-up rows
+     * carry MAL's advertised title plus the scorer's score and nothing else.
+     * Non-opt-in values (false, 1, junk) keep the default path.
      */
-    public function test_off_host_paging_next_link_is_refused(): void
+    public function test_candidates_option_flows_through_search_and_defaults_stay_untouched(): void
     {
-        $counters = new \stdClass();
-        $counters->now = 1_760_000_000.0;
-
-        $page1 = json_encode([
-            'data' => [
-                ['node' => ['id' => 7, 'title' => 'Fate/stay night', 'alternative_titles' => ['synonyms' => []]]],
-            ],
-            'paging' => ['next' => 'https://evil.example.com/v2/anime?q=Fate&offset=100'],
-        ]) ?: '{}';
-        $evil = json_encode([
-            'data' => [
-                ['node' => ['id' => 99, 'title' => 'Fate', 'alternative_titles' => ['synonyms' => []]]],
-            ],
-        ]) ?: '{}';
-
-        $provider = $this->makeFiberProvider([
-            'evil.example.com' => new Response(200, [], $evil),
-            '/v2/anime?q=' => new Response(200, [], $page1),
-        ], $counters);
-
-        $lookup = new \Fiber(static fn (): ?int => $provider->findIdByTitle('Fate'));
-        $this->driveUntilDone([$lookup], $counters);
-
-        $this->assertSame(1, $counters->requests, 'an off-host paging.next must never be fetched (phlix-myanimelist-012 host pin)');
-        $this->assertSame(7, $lookup->getReturn(), 'the single-page prefix candidate stands when the off-host link is refused');
-    }
-
-    /**
-     * Acceptance (c): the adapter search() gains a `candidates` option that
-     * returns the ranked scored list in ONE request (no per-candidate details
-     * hop — the '/v2/anime/6?' stub below is a sentinel: any candidate-path
-     * details fetch would surface its synopsis, which these rows must not
-     * carry). Without the option, callers keep today's enriched zero-or-one
-     * shape untouched.
-     */
-    public function test_candidates_seam_returns_ranked_scored_rows_and_the_default_shape_is_unchanged(): void
-    {
-        $page = json_encode([
-            'data' => [
-                ['node' => ['id' => 5, 'title' => 'Fate/stay night', 'alternative_titles' => ['synonyms' => []]]],
-                ['node' => ['id' => 6, 'title' => 'Fate', 'alternative_titles' => ['synonyms' => []]]],
-                ['node' => ['id' => 7, 'title' => 'Fate/Grand Order', 'alternative_titles' => ['synonyms' => []]]],
-            ],
-        ]) ?: '{}';
         $detail = json_encode([
-            'id' => 6,
-            'title' => 'Fate',
-            'main_picture' => ['large' => 'https://cdn.myanimelist.net/fate.jpg'],
-            'synopsis' => 'SENTINEL — a details hop belongs to the top-1 path only',
+            'id' => 1,
+            'title' => 'Ghost',
+            'main_picture' => ['large' => 'https://cdn.myanimelist.net/poster-l.jpg'],
+            'synopsis' => 'A haunted shell.',
             'media_type' => 'tv',
         ]) ?: '{}';
 
-        $provider = $this->makeProvider([
-            '/v2/anime/6?' => new Response(200, [], $detail),
-            '/v2/anime?q=' => new Response(200, [], $page),
-        ]);
-        $adapter = new MyanimelistMetadataProviderAdapter($provider);
+        $pages = ['q=Ghost' => ['data' => [
+            ['node' => ['id' => 1, 'title' => 'Ghost']],
+            ['node' => ['id' => 2, 'title' => 'Ghost in the Shell']],
+            ['node' => ['id' => 3, 'title' => 'The Ghost Room']],
+        ]], '/anime/1?' => json_decode($detail, true) ?: []];
 
-        $rows = $adapter->search('Fate', ['candidates' => true]);
-        $this->assertSame([
-            ['id' => '6', 'title' => 'Fate', 'score' => 1000],
-            ['id' => '5', 'title' => 'Fate/stay night', 'score' => 789],
-            ['id' => '7', 'title' => 'Fate/Grand Order', 'score' => 788],
-        ], $rows, 'candidates=true must yield the full ranked list, exact first, ids as strings, band scores descending');
+        // The default path and the seam share one fixture set; separate
+        // provider instances keep the transport cache from shortening the
+        // second flow's request count.
+        $defaultCounters = new \stdClass();
+        $defaultCounters->requests = 0;
+        $defaultCounters->urls = [];
+        $defaultProvider = $this->makePagingProvider($pages, $defaultCounters);
 
-        $capped = $adapter->search('Fate', ['candidates' => 2]);
-        $this->assertCount(2, $capped, 'an integer candidates option caps the list');
-        $this->assertSame('6', $capped[0]['id']);
+        $default = $defaultProvider->search('Ghost');
+        $this->assertCount(1, $default);
+        $this->assertSame(
+            ['id', 'title', 'overview', 'poster_path'],
+            array_keys($default[0]),
+            'the default row shape is frozen'
+        );
+        $this->assertSame('1', $default[0]['id']);
 
-        $widened = $adapter->search('Fate', ['candidates' => 99]);
-        $this->assertCount(3, $widened, 'a request above the seam cap is clamped, never erroring');
+        $candidateCounters = new \stdClass();
+        $candidateCounters->requests = 0;
+        $candidateCounters->urls = [];
+        $candidateProvider = $this->makePagingProvider($pages, $candidateCounters);
 
-        $asText = $adapter->search('Fate', ['candidates' => '99']);
-        $this->assertCount(3, $asText, 'a digit-string candidates option is accepted');
+        $candidates = $candidateProvider->search('Ghost', ['candidates' => true]);
+        $this->assertCount(3, $candidates);
+        $this->assertSame(['id', 'title', 'overview', 'poster_path', 'score'], array_keys($candidates[0]));
+        $this->assertSame(1000, $candidates[0]['score']);
+        $this->assertSame('Ghost', $candidates[0]['title']);
+        $this->assertSame('A haunted shell.', $candidates[0]['overview']);
+        $this->assertSame(['id', 'title', 'score'], array_keys($candidates[1]));
+        $this->assertSame('2', $candidates[1]['id']);
+        $this->assertSame(787, $candidates[1]['score']);
+        $this->assertSame(591, $candidates[2]['score']);
+        $this->assertSame(2, $candidateCounters->requests, 'candidates add zero extra hops: one search + one details');
 
-        $fallback = $adapter->search('Fate', ['candidates' => false]);
-        $this->assertCount(1, $fallback, 'candidates=false (and 0/garbage) must fall through to the top-1 path');
-        $this->assertSame('SENTINEL — a details hop belongs to the top-1 path only', $fallback[0]['overview'] ?? null);
-        $this->assertArrayNotHasKey('score', $fallback[0], 'the top-1 shape carries no score key');
+        $notOptInCounters = new \stdClass();
+        $notOptInCounters->requests = 0;
+        $notOptInCounters->urls = [];
+        $notOptInProvider = $this->makePagingProvider($pages, $notOptInCounters);
 
-        $default = $adapter->search('Fate');
-        $this->assertSame($fallback, $default, 'a no-options caller sees exactly today\'s enriched top-1 row');
-
-        $viaInterface = $provider->search('Fate', ['candidates' => true]);
-        $this->assertSame(1000, $viaInterface[0]['score'] ?? null, 'the MetadataSourceInterface search() must carry the score through');
-    }
-
-    /**
-     * Acceptance (d): every hop in the walk — each search page AND the
-     * details enrichment — reserves its own 1/s slot: a 2-page walk that lands
-     * the exact on page 2 costs 3 requests, 2 limiter sleeps and pushes the
-     * reserved-slot state two full intervals.
-     */
-    public function test_every_page_turn_and_the_details_hop_reserve_their_own_rate_limiter_slot(): void
-    {
-        $counters = new \stdClass();
-        $counters->now = 1_760_000_000.0;
-        $base = $counters->now;
-
-        $page1 = json_encode([
-            'data' => [
-                ['node' => ['id' => 5, 'title' => 'Fate/stay night', 'alternative_titles' => ['synonyms' => []]]],
-            ],
-            'paging' => ['next' => 'https://api.myanimelist.net/v2/anime?q=Fate&limit=100&offset=100'],
-        ]) ?: '{}';
-        $page2 = json_encode([
-            'data' => [
-                ['node' => ['id' => 6, 'title' => 'Fate', 'alternative_titles' => ['synonyms' => []]]],
-            ],
-        ]) ?: '{}';
-        $detail = json_encode([
-            'id' => 6,
-            'title' => 'Fate',
-            'main_picture' => ['large' => 'https://cdn.myanimelist.net/fate.jpg'],
-            'synopsis' => 'A boy finds a sword...',
-            'media_type' => 'tv',
-        ]) ?: '{}';
-
-        $provider = $this->makeFiberProvider([
-            'offset=100' => new Response(200, [], $page2),
-            '/v2/anime/6?' => new Response(200, [], $detail),
-            '/v2/anime?q=' => new Response(200, [], $page1),
-        ], $counters);
-
-        $search = new \Fiber(static fn (): array => $provider->search('Fate'));
-        $this->driveUntilDone([$search], $counters);
-
-        $this->assertSame(3, $counters->requests, 'two search pages plus the details hop');
-        $this->assertSame(2, $counters->slots, 'each hop behind the first must sleep a full limiter interval (phlix-myanimelist-012 slot pin)');
-        $this->assertSame($base + 2.0, $this->lastRequestTimestampOf($provider));
-        $result = $search->getReturn();
-        $this->assertSame('A boy finds a sword...', $result[0]['overview'] ?? null, 'the walk must still deliver the enriched top-1 row');
-    }
-
-    /**
-     * The candidates door shares findIdByTitle's guards: a one-character query
-     * is refused WITHOUT any transport (counters prove zero requests), so the
-     * seam cannot be used to spam MAL with short queries.
-     */
-    public function test_find_candidates_by_title_refuses_queries_below_the_length_floor_without_a_request(): void
-    {
-        $counters = new \stdClass();
-        $counters->now = 1_760_000_000.0;
-
-        $provider = $this->makeFiberProvider([], $counters);
-
-        $door = new \Fiber(static fn (): array => $provider->findCandidatesByTitle('g', 5));
-        $this->driveUntilDone([$door], $counters);
-
-        $this->assertSame([], $door->getReturn());
-        $this->assertSame(0, $counters->requests, 'the length floor must refuse before the limiter, not after a round trip');
+        foreach ([['candidates' => false], ['candidates' => 1], ['candidates' => 'yes'], []] as $options) {
+            $rows = $notOptInProvider->search('Ghost', $options);
+            $this->assertCount(1, $rows, 'non-opt-in candidates values keep the single-result contract');
+            $this->assertArrayNotHasKey('score', $rows[0]);
+        }
     }
 }

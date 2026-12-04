@@ -14,6 +14,7 @@ namespace Phlix\Myanimelist\Tests\Unit;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Phlix\Media\Metadata\MetadataProviderInterface;
 use Phlix\Myanimelist\MyanimelistMetadataProvider;
+use Phlix\Myanimelist\MyanimelistTransport;
 use Phlix\Myanimelist\MyanimelistMetadataProviderAdapter;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
@@ -33,6 +34,20 @@ use Psr\Container\ContainerInterface;
  */
 final class MyanimelistMetadataProviderAdapterTest extends TestCase
 {
+
+    /**
+     * The transport collaborator behind a provider instance; request state
+     * lives on MyanimelistTransport since the S-myanimelist-23
+     * decomposition.
+     */
+    private function transportOf(MyanimelistMetadataProvider $provider): MyanimelistTransport
+    {
+        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'transport');
+        $prop->setAccessible(true);
+
+        return $prop->getValue($provider);
+    }
+
     /**
      * Build a provider with an in-object probe that returns controlled MAL
      * API responses without touching the network.
@@ -127,12 +142,12 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
             }
         };
 
-        // Inject the fake client via reflection. Use the parent class name for the
-        // private property since private properties are not inherited into the
-        // anonymous subclass's reflection context.
-        $httpClient = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'httpClient');
+        // Inject the fake client via reflection onto the transport
+        // collaborator behind the driver (state moved there in the
+        // S-myanimelist-23 decomposition; transportOf() resolves it).
+        $httpClient = new \ReflectionProperty(MyanimelistTransport::class, 'httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         // Noop the rate-limit sleep and cooperative-wait tick via the visible
         // test seams (PG-178). httpClient stays reflection-injected: it is not
@@ -345,7 +360,7 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         // mis-keyed revival now throws from the harness instead of degrading
         // through registerWithMetadataManager's catch-and-log).
         $provider = $this->makeProviderWithProbe([
-            'https://api.myanimelist.net/v2/anime?q=test&limit=10&fields=id,title,alternative_titles'
+            'https://api.myanimelist.net/v2/anime?q=test&limit=100&fields=id,title,alternative_titles'
                 => ['data' => [['node' => ['id' => 1]]]],
         ]);
         $ref = new \ReflectionMethod($provider, 'registerWithMetadataManager');
@@ -382,7 +397,7 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
     public function test_public_bridge_find_id_by_title(): void
     {
         $provider = $this->makeProviderWithProbe([
-            'https://api.myanimelist.net/v2/anime?q=Trigun&limit=10' => [
+            'https://api.myanimelist.net/v2/anime?q=Trigun&limit=100' => [
                 'data' => [['node' => ['id' => 42, 'title' => 'Trigun']]],
             ],
         ]);
@@ -474,6 +489,13 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
     // search edge cases
     // -------------------------------------------------------------------------
 
+    /**
+     * Conviction pin (phlix-myanimelist-029): when the details hop blips to an
+     * empty map, the stub row must carry the resolved id with the title key
+     * ABSENT (never the query string, never present-null per the shape law of
+     * phlix-myanimelist-006). A prior arm wrote `'title' => $query`, persisting
+     * the user's search input as metadata whenever MAL 5xx'd with no retry.
+     */
     public function test_search_when_fetch_anime_metadata_returns_empty_details(): void
     {
         // Provider returns MAL ID but no details
@@ -487,12 +509,10 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         $adapter = new MyanimelistMetadataProviderAdapter($provider);
         $result = $adapter->search('Trigun');
 
-        // Should still return a usable stub with just id and title
-        $this->assertCount(1, $result);
-        $this->assertSame('42', $result[0]['id']);
-        $this->assertSame('Trigun', $result[0]['title']);
-        $this->assertArrayNotHasKey('overview', $result[0]);
-        $this->assertArrayNotHasKey('poster_path', $result[0]);
+        // Id-only row: title absent, and the query string never leaks in.
+        $this->assertSame([['id' => '42']], $result);
+        $this->assertArrayNotHasKey('title', $result[0]);
+        $this->assertStringNotContainsString('Trigun', json_encode($result));
     }
 
     public function test_search_with_details_having_no_synopsis_or_poster(): void

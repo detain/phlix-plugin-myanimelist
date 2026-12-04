@@ -10,7 +10,7 @@
 This plugin fetches structured anime metadata from [MyAnimeList](https://myanimelist.net/)
 using the official **MAL API v2** (`https://api.myanimelist.net/v2`):
 
-1. **Search** (`GET /anime?q=...`) — resolve a title to a MAL anime ID (best match)
+1. **Search** (`GET /anime?q=...&limit=100`, following `paging.next` within a small page budget) — resolve a title to a MAL anime ID (best match; an opt-in `candidates` option returns the ranked candidates instead)
 2. **Details** (`GET /anime/{id}?fields=...`) — fetch titles, synopsis, episodes, rating, studio
 
 Every request carries an `X-MAL-CLIENT-ID` header with your MyAnimeList Client ID.
@@ -154,12 +154,10 @@ the priority list, the plugin answers nothing on tagged 1.2.x hosts — see the
 `onEnable` registers the {@see MyanimelistMetadataProviderAdapter} with the host's
 MetadataManager, which then drives the standard triad against the adapter:
 
-1. **Search** — `GET /anime?q=<title>&limit=100&fields=id,title,alternative_titles`, then up to 3 pages
-   along same-host `paging.next` links (an exact match ends the walk early). Every candidate
-   is scored against all of its titles (exact > prefix > contains, including English/Japanese/synonym
+1. **Search** — `GET /anime?q=<title>&limit=100&fields=id,title,alternative_titles` (MAL's window cap), following the server-advertised `paging.next` link for up to 3 pages so an exact match ranked below the first window is still reachable. Every candidate MAL returns is scored against all of its titles (exact > prefix > contains, including English/Japanese/synonym
    alternatives) and the single best match is returned — MAL's popularity ranking is not taken at
-   face value. With the adapter `search()` `candidates` option the reply is instead the ranked scored
-   list (`{id, title, score}`, one hop, no details enrichment) for manual-match UIs.
+   face value. Callers that want the choice set pass `$options['candidates']` and receive every
+   floor-clearing candidate ranked best-first with its `score` (head row enriched like the default).
 2. **Details** — `GET /anime/{id}?fields=...` for full anime data.
 3. **Images** — poster (`main_picture`) + fanart (first `pictures` entry).
 
@@ -176,7 +174,7 @@ Like the adapter-routed bridge calls, it honors the PG-171 disable latch: after
 - **Auth**: every request sends `X-MAL-CLIENT-ID: <client_id>`
 - **Redirects**: refused outright (`'allow_redirects' => ['max' => 0]`) — the credential header is never
   re-issued to a redirect target; a 3xx is treated as a failed lookup
-- **Search**: `GET /anime?q=<query>&limit=100&fields=id,title,alternative_titles` → `{ "data": [ { "node": { "id", "title", ... } } ], "paging": { "next", ... } }`; MAL caps `limit` at 100 and ranks by popularity, so the provider walks `paging.next` (same-origin URLs under the API base only — a foreign link would take the `X-MAL-CLIENT-ID` header off-host, refused like a redirect) up to a 3-page budget per lookup
+- **Search**: `GET /anime?q=<query>&limit=100&fields=id,title,alternative_titles` → `{ "data": [ { "node": { "id", "title", ... } } ], "paging": { "next": ... } }`; a `paging.next` link is followed only when it is an absolute `https` URL on the pinned API host (the credential header is never re-issued to another origin), at most 3 pages per lookup
 - **NSFW default-deny**: requests never send `nsfw`/`nsfw_all`, so MAL omits
   adult entries from search and refuses them via details — adult variants
   simply never match. The details `rating` classification (`g`, `pg-13`,
@@ -200,10 +198,12 @@ Like the adapter-routed bridge calls, it honors the PG-171 disable latch: after
   interval) so one pathological response can never park a resident worker
   (the pause yields to the event loop only under Swoole runtime hooks; in an
   unhooked worker the regime gate below refuses the lookup before a pause is
-   ever scheduled). A **title search is a multi-hop path** (up to a 3-page ID search walk, then
-   details enrichment — each page and the details fetch a distinct URL and its own slot), so one
-   search costs 2 slots for the common single-page hit and **up to page-budget + 1 = 4 slots**
-   (~4 s of pacing) in the worst case.
+  ever scheduled). A **title search is a two-hop path** (ID search, then
+  details enrichment — two distinct URLs), so its effective limiter cost is
+  **2×1/s per worker** — up to 2 slots and ~2 s of pacing per search. The ID
+  hop may span up to 3 search pages when MAL advertises `paging.next`
+  (window-100 walk, phlix-myanimelist-012), each page turn consuming its own
+  slot, so the honest worst case for one search is 4 slots and ~4 s.
   Duplicate concurrent lookups of the **same** URL coalesce through a
   single-flight map: a joiner awaits the one in-progress flight and reads its
   parked answer instead of reserving its own slot and re-fetching (a failed

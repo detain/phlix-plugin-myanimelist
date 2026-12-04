@@ -14,6 +14,7 @@ namespace Phlix\Myanimelist\Tests\Unit;
 
 use PHPUnit\Framework\Attributes\DataProvider;
 use Phlix\Myanimelist\MyanimelistMetadataProvider;
+use Phlix\Myanimelist\MyanimelistTransport;
 use Phlix\Shared\Metadata\MetadataSourceInterface;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
@@ -29,6 +30,20 @@ use Psr\Container\ContainerInterface;
  */
 final class MyanimelistMetadataProviderTest extends TestCase
 {
+
+    /**
+     * The transport collaborator behind a provider instance; request state
+     * lives on MyanimelistTransport since the S-myanimelist-23
+     * decomposition.
+     */
+    private function transportOf(MyanimelistMetadataProvider $provider): MyanimelistTransport
+    {
+        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'transport');
+        $prop->setAccessible(true);
+
+        return $prop->getValue($provider);
+    }
+
     /**
      * Build a provider instance with test settings.
      */
@@ -83,11 +98,11 @@ final class MyanimelistMetadataProviderTest extends TestCase
     {
         $provider = new MyanimelistMetadataProvider(['client_id' => 'test-id']);
 
-        $ref = new \ReflectionClass($provider);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $prop = $ref->getProperty('httpClient');
         $prop->setAccessible(true);
 
-        $this->assertNull($prop->getValue($provider), 'construction never builds the HTTP client');
+        $this->assertNull($prop->getValue($this->transportOf($provider)), 'construction never builds the HTTP client');
     }
 
     // -------------------------------------------------------------------------
@@ -372,9 +387,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
                 return null;
             }
         };
-        $httpClient = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'httpClient');
+        $httpClient = new \ReflectionProperty(MyanimelistTransport::class, 'httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $client);
+        $httpClient->setValue($this->transportOf($provider), $client);
 
         // Invalid external ids short-circuit through the adapter's parseMalId()
         // guard to an empty result — no network call.
@@ -403,11 +418,21 @@ final class MyanimelistMetadataProviderTest extends TestCase
      */
     private function readPrivate(MyanimelistMetadataProvider $provider, string $property): mixed
     {
-        $reflection = new \ReflectionClass($provider);
+        $transportProps = [
+            'cache', 'negativeCache', 'inFlight', 'httpClient', 'clock',
+            'timerSleep', 'waitTick', 'coroutineHooksProbe',
+            'coroutineContextProbe', 'coroutineHooksActiveMemo',
+            'coroutineRefusalLogged', 'verifyTls', 'clientId',
+            'lastRequestTimestamp', 'retryAfterUntil',
+        ];
+        $source = in_array($property, $transportProps, true)
+            ? $this->transportOf($provider)
+            : $provider;
+        $reflection = new \ReflectionClass($source);
         $reflectionProperty = $reflection->getProperty($property);
         $reflectionProperty->setAccessible(true);
 
-        return $reflectionProperty->getValue($provider);
+        return $reflectionProperty->getValue($source);
     }
 
     // -------------------------------------------------------------------------
@@ -472,10 +497,10 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         // Slot-never-reserved is the stronger stamp: a reintroduced API call
         // would reserve its limiter slot synchronously, however instant.
-        $lastReq = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'lastRequestTimestamp');
+        $lastReq = new \ReflectionProperty(MyanimelistTransport::class, 'lastRequestTimestamp');
         $this->assertSame(
             0.0,
-            $lastReq->getValue($provider),
+            $lastReq->getValue($this->transportOf($provider)),
             'onEnable() reached the rate-limited request path — it must never '
                 . 'perform network I/O; either would surface to the admin UI as '
                 . '"the request timed out".'
@@ -1533,10 +1558,10 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         // Record a short back-off, then assert enforceRateLimit sleeps it out
         // on the fake clock and clears the deadline.
-        $reflection = new \ReflectionClass($provider);
+        $reflection = new \ReflectionClass(MyanimelistTransport::class);
         $prop = $reflection->getProperty('retryAfterUntil');
         $prop->setAccessible(true);
-        $prop->setValue($provider, 1_760_000_000.5);
+        $prop->setValue($this->transportOf($provider), 1_760_000_000.5);
 
         $this->invokePrivate($provider, 'enforceRateLimit', []);
 
@@ -1546,7 +1571,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->assertSame([0.25], $sleeps, 'must sleep out exactly the recorded back-off on the injected clock');
         $this->assertSame(1_760_000_000.5, $now);
         // And cleared the back-off so it is not re-applied next call.
-        $this->assertSame(0.0, $prop->getValue($provider));
+        $this->assertSame(0.0, $prop->getValue($this->transportOf($provider)));
         // The next-request stamp moved with the (fake) clock.
         $this->assertSame(
             1_760_000_000.5,
@@ -1585,14 +1610,14 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $provider = $this->makeProvider();
 
         // Populate the cache via reflection
-        $reflection = new \ReflectionClass($provider);
+        $reflection = new \ReflectionClass(MyanimelistTransport::class);
         $cacheProp = $reflection->getProperty('cache');
         $cacheProp->setAccessible(true);
-        $cacheProp->setValue($provider, ['test' => ['data' => 'value']]);
+        $cacheProp->setValue($this->transportOf($provider), ['test' => ['data' => 'value']]);
 
         $provider->onDisable();
 
-        $this->assertSame([], $cacheProp->getValue($provider));
+        $this->assertSame([], $cacheProp->getValue($this->transportOf($provider)));
     }
 
     // -------------------------------------------------------------------------
@@ -1740,11 +1765,11 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $provider = $this->makeProvider();
 
         $reflection = new \ReflectionClass($provider);
-        $httpClientProp = $reflection->getProperty('httpClient');
+        $httpClientProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
         $httpClientProp->setAccessible(true);
 
         // Should be null initially
-        $this->assertNull($httpClientProp->getValue($provider));
+        $this->assertNull($httpClientProp->getValue($this->transportOf($provider)));
 
         $method = $reflection->getMethod('getHttpClient');
         $method->setAccessible(true);
@@ -1771,9 +1796,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
-        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
-        $retryAfterProp->setValue($provider, 0.0);
+        $retryAfterProp->setValue($this->transportOf($provider), 0.0);
 
         $method = $reflection->getMethod('recordRetryAfterFromResponse');
         $method->setAccessible(true);
@@ -1784,7 +1809,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $method->invoke($provider, $response);
 
         // 5 seconds from the fake base, recorded on the monotonic base.
-        $this->assertSame(1005.0, $retryAfterProp->getValue($provider));
+        $this->assertSame(1005.0, $retryAfterProp->getValue($this->transportOf($provider)));
     }
 
     public function test_record_retry_after_uses_default_when_no_retry_after_header(): void
@@ -1793,10 +1818,10 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
-        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
 
-        $retryAfterProp->setValue($provider, 0.0);
+        $retryAfterProp->setValue($this->transportOf($provider), 0.0);
 
         $method = $reflection->getMethod('recordRetryAfterFromResponse');
         $method->setAccessible(true);
@@ -1807,7 +1832,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $method->invoke($provider, $response);
 
         // Default RATE_LIMIT_INTERVAL_SEC (1.0) from the fake base, exactly.
-        $this->assertSame(1001.0, $retryAfterProp->getValue($provider));
+        $this->assertSame(1001.0, $retryAfterProp->getValue($this->transportOf($provider)));
     }
 
     public function test_record_retry_after_does_not_decrease_existing_backoff(): void
@@ -1816,12 +1841,12 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
-        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
 
         // Set a long backoff on the same monotonic base
         $longBackoff = 1300.0;
-        $retryAfterProp->setValue($provider, $longBackoff);
+        $retryAfterProp->setValue($this->transportOf($provider), $longBackoff);
 
         $method = $reflection->getMethod('recordRetryAfterFromResponse');
         $method->setAccessible(true);
@@ -1832,7 +1857,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $method->invoke($provider, $response);
 
         // Should NOT have decreased the backoff
-        $this->assertSame($longBackoff, $retryAfterProp->getValue($provider));
+        $this->assertSame($longBackoff, $retryAfterProp->getValue($this->transportOf($provider)));
     }
 
     public function test_record_retry_after_clamps_absurdly_large_headers(): void
@@ -1841,9 +1866,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
-        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
-        $retryAfterProp->setValue($provider, 0.0);
+        $retryAfterProp->setValue($this->transportOf($provider), 0.0);
 
         $method = $reflection->getMethod('recordRetryAfterFromResponse');
         $method->setAccessible(true);
@@ -1855,7 +1880,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         // Clamped to MAX_RETRY_AFTER_SEC (300): parked ~5 minutes on the fake
         // base (1000 + 300 = 1300), never a century.
-        $this->assertSame(1300.0, $retryAfterProp->getValue($provider));
+        $this->assertSame(1300.0, $retryAfterProp->getValue($this->transportOf($provider)));
     }
 
     public function test_record_retry_after_falls_back_on_non_finite_header_values(): void
@@ -1864,9 +1889,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
-        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
-        $retryAfterProp->setValue($provider, 0.0);
+        $retryAfterProp->setValue($this->transportOf($provider), 0.0);
 
         $method = $reflection->getMethod('recordRetryAfterFromResponse');
         $method->setAccessible(true);
@@ -1877,7 +1902,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         $method->invoke($provider, $response);
 
-        $newValue = $retryAfterProp->getValue($provider);
+        $newValue = $retryAfterProp->getValue($this->transportOf($provider));
         $this->assertFinite($newValue);
         // Non-finite values fall back to the default RATE_LIMIT_INTERVAL_SEC
         // (1.0) from the fake base, exactly.
@@ -1904,9 +1929,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $provider->setClockForTest(static fn(): float => 1000.0);
 
         $reflection = new \ReflectionClass($provider);
-        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
-        $retryAfterProp->setValue($provider, 0.0);
+        $retryAfterProp->setValue($this->transportOf($provider), 0.0);
 
         $method = $reflection->getMethod('recordRetryAfterFromResponse');
         $method->setAccessible(true);
@@ -1920,7 +1945,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         // ~90s remaining, bridged onto the fake base: deadline ≈ 1000 + 90.
         // The ±1.5s window only absorbs RFC7231 second-truncation at header
         // build; the pre-fix 1300.0 clamp value is far outside it.
-        $newValue = $retryAfterProp->getValue($provider);
+        $newValue = $retryAfterProp->getValue($this->transportOf($provider));
         $this->assertGreaterThan(1087.5, $newValue);
         $this->assertLessThan(1091.5, $newValue);
     }
@@ -1948,16 +1973,16 @@ final class MyanimelistMetadataProviderTest extends TestCase
         });
 
         $reflection = new \ReflectionClass($provider);
-        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
-        $lastReqProp = $reflection->getProperty('lastRequestTimestamp');
+        $lastReqProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('lastRequestTimestamp');
         $lastReqProp->setAccessible(true);
-        $lastReqProp->setValue($provider, 0.0);
+        $lastReqProp->setValue($this->transportOf($provider), 0.0);
 
         $record = $reflection->getMethod('recordRetryAfterFromResponse');
         $record->setAccessible(true);
         $record->invoke($provider, new \Workerman\Http\Response(429, ['Retry-After' => '300'], ''));
-        $this->assertSame(1300.0, $retryAfterProp->getValue($provider));
+        $this->assertSame(1300.0, $retryAfterProp->getValue($this->transportOf($provider)));
 
         $enforce = $reflection->getMethod('enforceRateLimit');
         $enforce->setAccessible(true);
@@ -1969,16 +1994,16 @@ final class MyanimelistMetadataProviderTest extends TestCase
         // wait = 1300 - 700: the deadline held on the base, it did not
         // collapse to the stepped-down now.
         $this->assertSame([600.0], $sleeps);
-        $this->assertSame(1300.0, $lastReqProp->getValue($provider));
+        $this->assertSame(1300.0, $lastReqProp->getValue($this->transportOf($provider)));
         // Deadline was observed and consumed by this caller → cleared.
-        $this->assertSame(0.0, $retryAfterProp->getValue($provider));
+        $this->assertSame(0.0, $retryAfterProp->getValue($this->transportOf($provider)));
 
         // Second call on the stepped base: the inter-request window runs from
         // the RESERVED slot (1300), so a backward step cannot launder it —
         // wait = 1301 - 700.
         $enforce->invoke($provider);
         $this->assertSame([600.0, 601.0], $sleeps);
-        $this->assertSame(1301.0, $lastReqProp->getValue($provider));
+        $this->assertSame(1301.0, $lastReqProp->getValue($this->transportOf($provider)));
     }
 
     /**
@@ -2000,16 +2025,16 @@ final class MyanimelistMetadataProviderTest extends TestCase
         });
 
         $reflection = new \ReflectionClass($provider);
-        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
-        $lastReqProp = $reflection->getProperty('lastRequestTimestamp');
+        $lastReqProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('lastRequestTimestamp');
         $lastReqProp->setAccessible(true);
-        $lastReqProp->setValue($provider, 0.0);
+        $lastReqProp->setValue($this->transportOf($provider), 0.0);
 
         $record = $reflection->getMethod('recordRetryAfterFromResponse');
         $record->setAccessible(true);
         $record->invoke($provider, new \Workerman\Http\Response(429, ['Retry-After' => '300'], ''));
-        $this->assertSame(1300.0, $retryAfterProp->getValue($provider));
+        $this->assertSame(1300.0, $retryAfterProp->getValue($this->transportOf($provider)));
 
         $enforce = $reflection->getMethod('enforceRateLimit');
         $enforce->setAccessible(true);
@@ -2018,8 +2043,8 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $now = 1250.0;
         $enforce->invoke($provider);
         $this->assertSame([50.0], $sleeps);
-        $this->assertSame(1300.0, $lastReqProp->getValue($provider));
-        $this->assertSame(0.0, $retryAfterProp->getValue($provider));
+        $this->assertSame(1300.0, $lastReqProp->getValue($this->transportOf($provider)));
+        $this->assertSame(0.0, $retryAfterProp->getValue($this->transportOf($provider)));
 
         // Next window runs from the reserved slot: wait = 1301 - 1250.
         $enforce->invoke($provider);
@@ -2047,22 +2072,22 @@ final class MyanimelistMetadataProviderTest extends TestCase
         });
 
         $reflection = new \ReflectionClass($provider);
-        $lastReqProp = $reflection->getProperty('lastRequestTimestamp');
+        $lastReqProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('lastRequestTimestamp');
         $lastReqProp->setAccessible(true);
-        $lastReqProp->setValue($provider, 0.0);
+        $lastReqProp->setValue($this->transportOf($provider), 0.0);
 
         $enforce = $reflection->getMethod('enforceRateLimit');
         $enforce->setAccessible(true);
 
         // First request on a virgin limiter: slot reserved at now, no sleep.
         $enforce->invoke($provider);
-        $this->assertSame(1000.0, $lastReqProp->getValue($provider));
+        $this->assertSame(1000.0, $lastReqProp->getValue($this->transportOf($provider)));
         $this->assertSame([], $sleeps);
 
         // Forward step past the window: nothing owed.
         $now = 1020.0;
         $enforce->invoke($provider);
-        $this->assertSame(1020.0, $lastReqProp->getValue($provider));
+        $this->assertSame(1020.0, $lastReqProp->getValue($this->transportOf($provider)));
         $this->assertSame([], $sleeps);
 
         // Backward step inside the freshly reserved window: the wait runs
@@ -2070,7 +2095,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $now = 1019.5;
         $enforce->invoke($provider);
         $this->assertSame([1.5], $sleeps);
-        $this->assertSame(1021.0, $lastReqProp->getValue($provider));
+        $this->assertSame(1021.0, $lastReqProp->getValue($this->transportOf($provider)));
     }
 
     // -------------------------------------------------------------------------
@@ -2553,11 +2578,11 @@ final class MyanimelistMetadataProviderTest extends TestCase
     {
         $provider = $this->makeProvider();
 
-        $reflection = new \ReflectionClass($provider);
-        $clockProp = $reflection->getProperty('clock');
+        $reflection = new \ReflectionClass(MyanimelistTransport::class);
+        $clockProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('clock');
         $clockProp->setAccessible(true);
 
-        $clock = $clockProp->getValue($provider);
+        $clock = $clockProp->getValue($this->transportOf($provider));
         $this->assertIsCallable($clock);
 
         $first = $clock();
@@ -2599,12 +2624,12 @@ final class MyanimelistMetadataProviderTest extends TestCase
             return $now;
         });
 
-        $ref = new \ReflectionClass($provider);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $last = $ref->getProperty('lastRequestTimestamp');
         $last->setAccessible(true);
         $until = $ref->getProperty('retryAfterUntil');
         $until->setAccessible(true);
-        $until->setValue($provider, 1_760_000_002.0);
+        $until->setValue($this->transportOf($provider), 1_760_000_002.0);
 
         /** @var list<float> $sleeps */
         $sleeps = [];
@@ -2616,7 +2641,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
             $sleeps[] = $s;
             if (!$nested) {
                 $nested = true;
-                $until->setValue($provider, 1_760_000_009.0);
+                $until->setValue($self->transportOf($provider), 1_760_000_009.0);
                 $self->invokePrivate($provider, 'enforceRateLimit', []);
             }
         });
@@ -2625,15 +2650,15 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->assertSame(2.0, $sleeps[0]);
         // Second caller: slot after the first's reservation, bounded by the newer deadline.
         $this->assertSame(9.0, $sleeps[1]);
-        $this->assertSame(1_760_000_009.0, $last->getValue($provider));
+        $this->assertSame(1_760_000_009.0, $last->getValue($this->transportOf($provider)));
 
         // Sleep that throws is contained.
         $provider->setTimerSleepForTest(static function (float $s): void {
             throw new \RuntimeException('boom');
         });
-        $until->setValue($provider, 0.0);
+        $until->setValue($this->transportOf($provider), 0.0);
         $this->invokePrivate($provider, 'enforceRateLimit', []);
-        $this->assertSame(1_760_000_010.0, $last->getValue($provider));
+        $this->assertSame(1_760_000_010.0, $last->getValue($this->transportOf($provider)));
     }
 
     /**
@@ -2650,12 +2675,12 @@ final class MyanimelistMetadataProviderTest extends TestCase
         // wall-time delta needed (S-myanimelist-03).
         $provider->setClockForTest(static fn(): float => 1000.0);
 
-        $reflection = new \ReflectionClass($provider);
+        $reflection = new \ReflectionClass(MyanimelistTransport::class);
 
         // Slot reserved at exactly the current reading (elapsed = 0).
-        $lastReqProp = $reflection->getProperty('lastRequestTimestamp');
+        $lastReqProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('lastRequestTimestamp');
         $lastReqProp->setAccessible(true);
-        $lastReqProp->setValue($provider, 1000.0);
+        $lastReqProp->setValue($this->transportOf($provider), 1000.0);
 
         // Track whether timerSleep was called
         $sleepCalled = false;
@@ -2669,9 +2694,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
         });
 
         // Reset retryAfterUntil to 0 (no back-off)
-        $retryAfterProp = $reflection->getProperty('retryAfterUntil');
+        $retryAfterProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('retryAfterUntil');
         $retryAfterProp->setAccessible(true);
-        $retryAfterProp->setValue($provider, 0.0);
+        $retryAfterProp->setValue($this->transportOf($provider), 0.0);
 
         $this->invokePrivate($provider, 'enforceRateLimit', []);
 
@@ -2715,10 +2740,10 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         $provider = new MyanimelistMetadataProvider(['client_id' => 'test-id']);
 
-        $reflection = new \ReflectionClass($provider);
-        $httpClientProp = $reflection->getProperty('httpClient');
+        $reflection = new \ReflectionClass(MyanimelistTransport::class);
+        $httpClientProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
         $httpClientProp->setAccessible(true);
-        $httpClientProp->setValue($provider, $fakeClient);
+        $httpClientProp->setValue($this->transportOf($provider), $fakeClient);
 
         // No-op the timing closures via the visible test seams (PG-178).
         $provider->setTimerSleepForTest(static function (float $s): void {
@@ -3113,16 +3138,16 @@ final class MyanimelistMetadataProviderTest extends TestCase
     public function test_on_disable_nulls_the_pooled_http_client(): void
     {
         $provider = $this->makeProvider();
-        $property = (new \ReflectionClass($provider))->getProperty('httpClient');
+        $property = (new \ReflectionClass($this->transportOf($provider)))->getProperty('httpClient');
         $property->setAccessible(true);
 
         $stale = new \Workerman\Http\Client();
-        $property->setValue($provider, $stale);
-        $this->assertSame($stale, $property->getValue($provider));
+        $property->setValue($this->transportOf($provider), $stale);
+        $this->assertSame($stale, $property->getValue($this->transportOf($provider)));
 
         $provider->onDisable();
 
-        $this->assertNull($property->getValue($provider), 'onDisable() must drop the pooled client');
+        $this->assertNull($property->getValue($this->transportOf($provider)), 'onDisable() must drop the pooled client');
 
         $rebuilt = $this->invokePrivate($provider, 'getHttpClient', []);
         $this->assertInstanceOf(\Workerman\Http\Client::class, $rebuilt);
@@ -3189,10 +3214,10 @@ final class MyanimelistMetadataProviderTest extends TestCase
             }
         };
 
-        $reflection = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $reflection = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $reflection->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $retryAfter = $reflection->getProperty('retryAfterUntil');
         $retryAfter->setAccessible(true);
@@ -3202,9 +3227,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
         // First lookup: served a 503 -> the failure shape, nothing cached, and
         // the recorded deadline is clock() + 30 s on the fake monotonic base.
         $this->assertSame([], $provider->fetchAnimeMetadata(1));
-        $this->assertSame(1_030.0, $retryAfter->getValue($provider));
+        $this->assertSame(1_030.0, $retryAfter->getValue($this->transportOf($provider)));
         $this->assertSame([], $sleeps, 'the first request is not rate-limited');
-        $this->assertCount(0, $cache->getValue($provider), 'a 503 body is never cached');
+        $this->assertCount(0, $cache->getValue($this->transportOf($provider)), 'a 503 body is never cached');
 
         // Second lookup: the recorded deadline gates it — enforceRateLimit()
         // sleeps exactly the 30 s the header advertised (not the 1 s interval,
@@ -3213,7 +3238,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->assertSame([30.0], $sleeps);
 
         // ...and the fresh 503 re-records it for whoever comes next.
-        $this->assertSame(1_030.0, $retryAfter->getValue($provider));
+        $this->assertSame(1_030.0, $retryAfter->getValue($this->transportOf($provider)));
     }
 
     /**
@@ -3244,10 +3269,10 @@ final class MyanimelistMetadataProviderTest extends TestCase
     {
         $provider = new MyanimelistMetadataProvider(['client_id' => 'test-id']);
 
-        $property = (new \ReflectionClass($provider))->getProperty('timerSleep');
+        $property = (new \ReflectionClass($this->transportOf($provider)))->getProperty('timerSleep');
         $property->setAccessible(true);
         /** @var \Closure(float): void $timerSleep */
-        $timerSleep = $property->getValue($provider);
+        $timerSleep = $property->getValue($this->transportOf($provider));
 
         $start = hrtime(true);
         $timerSleep(0.002);
@@ -3266,10 +3291,10 @@ final class MyanimelistMetadataProviderTest extends TestCase
     {
         $provider = new MyanimelistMetadataProvider(['client_id' => 'test-id']);
 
-        $property = (new \ReflectionClass($provider))->getProperty('waitTick');
+        $property = (new \ReflectionClass($this->transportOf($provider)))->getProperty('waitTick');
         $property->setAccessible(true);
         /** @var \Closure(): void $waitTick */
-        $waitTick = $property->getValue($provider);
+        $waitTick = $property->getValue($this->transportOf($provider));
 
         $start = hrtime(true);
         $waitTick();
@@ -3347,9 +3372,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
             }
         };
 
-        $httpClient = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getProperty('httpClient');
+        $httpClient = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $client);
+        $httpClient->setValue($this->transportOf($provider), $client);
 
         $logger = new class () extends \Psr\Log\AbstractLogger {
             /** @var list<array{0: string, 1: string}> */
@@ -3391,10 +3416,20 @@ final class MyanimelistMetadataProviderTest extends TestCase
      */
     private function readDriverProperty(MyanimelistMetadataProvider $provider, string $property): mixed
     {
-        $prop = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getProperty($property);
+        $transportProps = [
+            'cache', 'negativeCache', 'inFlight', 'httpClient', 'clock',
+            'timerSleep', 'waitTick', 'coroutineHooksProbe',
+            'coroutineContextProbe', 'coroutineHooksActiveMemo',
+            'coroutineRefusalLogged', 'verifyTls', 'clientId',
+            'lastRequestTimestamp', 'retryAfterUntil',
+        ];
+        $source = in_array($property, $transportProps, true)
+            ? $this->transportOf($provider)
+            : $provider;
+        $prop = (new \ReflectionClass($source))->getProperty($property);
         $prop->setAccessible(true);
 
-        return $prop->getValue($provider);
+        return $prop->getValue($source);
     }
 
     /**
@@ -3571,9 +3606,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
         // would (onDisable nulls the pooled client, phlix-myanimelist-027),
         // at a clock still INSIDE the old 1121 window. Had the tombstone
         // survived, this lookup would stay suppressed with zero requests.
-        $prop = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getProperty('httpClient');
+        $prop = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
         $prop->setAccessible(true);
-        $prop->setValue($provider, $client);
+        $prop->setValue($this->transportOf($provider), $client);
 
         $this->assertNull($provider->httpGetJson($url));
         $this->assertSame(3, $client->requests, 'a cleared tombstone must not keep suppressing lookups inside its old window');
@@ -3623,9 +3658,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
             $seed[$keys[$i]] = [['seed' => $i], 1000.0];
         }
 
-        $cacheProp = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getProperty('cache');
+        $cacheProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('cache');
         $cacheProp->setAccessible(true);
-        $cacheProp->setValue($provider, $seed);
+        $cacheProp->setValue($this->transportOf($provider), $seed);
 
         // Fresh cache hit serves from memory AND touches the entry.
         $this->assertSame(['seed' => 0], $provider->httpGetJson('https://api.myanimelist.net/v2/anime/0?fields=id'));
@@ -3638,7 +3673,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->assertIsArray($provider->httpGetJson('https://api.myanimelist.net/v2/anime/5000?fields=id'));
         $this->assertSame(1, $client->requests, 'the eviction test depends on a real 513th WRITE happening');
 
-        $cache = $cacheProp->getValue($provider);
+        $cache = $cacheProp->getValue($this->transportOf($provider));
         $this->assertCount(512, $cache);
         $this->assertArrayNotHasKey($keys[1], $cache, 'the least-recently-used entry is the eviction victim');
         $this->assertArrayHasKey($keys[0], $cache, 'a just-read entry survives the next eviction (LRU, not FIFO)');

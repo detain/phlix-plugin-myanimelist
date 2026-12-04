@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Myanimelist\Tests\Unit;
 
 use Phlix\Myanimelist\MyanimelistMetadataProvider;
+use Phlix\Myanimelist\MyanimelistTransport;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
@@ -37,6 +38,20 @@ use Workerman\Http\Response;
  */
 final class MyanimelistCoroutineRegimeTest extends TestCase
 {
+
+    /**
+     * The transport collaborator behind a provider instance; request state
+     * lives on MyanimelistTransport since the S-myanimelist-23
+     * decomposition.
+     */
+    private function transportOf(MyanimelistMetadataProvider $provider): MyanimelistTransport
+    {
+        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'transport');
+        $prop->setAccessible(true);
+
+        return $prop->getValue($provider);
+    }
+
     /**
      * Build a bare provider with deterministic timing closures, an optional
      * probe, and a recording logger. NO HTTP client is injected by default:
@@ -143,12 +158,12 @@ final class MyanimelistCoroutineRegimeTest extends TestCase
 
     private function readPrivate(MyanimelistMetadataProvider $provider, string $property): mixed
     {
-        // The properties live on the PARENT class; a child's reflection does
-        // not expose them (same law the transport suite cites).
-        $p = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getProperty($property);
+        // Request state lives on the transport collaborator since the
+        // S-myanimelist-23 decomposition; read it through transportOf().
+        $p = (new \ReflectionClass(MyanimelistTransport::class))->getProperty($property);
         $p->setAccessible(true);
 
-        return $p->getValue($provider);
+        return $p->getValue($this->transportOf($provider));
     }
 
     /**
@@ -300,10 +315,10 @@ final class MyanimelistCoroutineRegimeTest extends TestCase
             }
         };
 
-        $ref = new \ReflectionClass(MyanimelistMetadataProvider::class);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $body = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/42?fields=id,title');
 
@@ -361,9 +376,9 @@ final class MyanimelistCoroutineRegimeTest extends TestCase
         $driver->setLogger($logger);
 
         $url = 'https://api.myanimelist.net/v2/anime/7?fields=id';
-        $p = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getProperty('cache');
+        $p = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('cache');
         $p->setAccessible(true);
-        $p->setValue($driver, [md5($url) => [['id' => 7], 999.0]]);
+        $p->setValue($this->transportOf($driver), [md5($url) => [['id' => 7], 999.0]]);
 
         $this->assertSame(['id' => 7], $driver->httpGetJson($url));
         $this->assertSame(0, $ticks);

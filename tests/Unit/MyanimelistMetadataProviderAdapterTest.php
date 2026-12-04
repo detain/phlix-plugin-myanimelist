@@ -14,6 +14,7 @@ namespace Phlix\Myanimelist\Tests\Unit;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Phlix\Media\Metadata\MetadataProviderInterface;
 use Phlix\Myanimelist\MyanimelistMetadataProvider;
+use Phlix\Myanimelist\MyanimelistTransport;
 use Phlix\Myanimelist\MyanimelistMetadataProviderAdapter;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
@@ -33,6 +34,20 @@ use Psr\Container\ContainerInterface;
  */
 final class MyanimelistMetadataProviderAdapterTest extends TestCase
 {
+
+    /**
+     * The transport collaborator behind a provider instance; request state
+     * lives on MyanimelistTransport since the S-myanimelist-23
+     * decomposition.
+     */
+    private function transportOf(MyanimelistMetadataProvider $provider): MyanimelistTransport
+    {
+        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'transport');
+        $prop->setAccessible(true);
+
+        return $prop->getValue($provider);
+    }
+
     /**
      * Build a provider with an in-object probe that returns controlled MAL
      * API responses without touching the network.
@@ -127,12 +142,12 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
             }
         };
 
-        // Inject the fake client via reflection. Use the parent class name for the
-        // private property since private properties are not inherited into the
-        // anonymous subclass's reflection context.
-        $httpClient = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'httpClient');
+        // Inject the fake client via reflection onto the transport
+        // collaborator behind the driver (state moved there in the
+        // S-myanimelist-23 decomposition; transportOf() resolves it).
+        $httpClient = new \ReflectionProperty(MyanimelistTransport::class, 'httpClient');
         $httpClient->setAccessible(true);
-        $httpClient->setValue($provider, $fakeClient);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         // Noop the rate-limit sleep and cooperative-wait tick via the visible
         // test seams (PG-178). httpClient stays reflection-injected: it is not

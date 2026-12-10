@@ -6,6 +6,16 @@ from git tags.
 
 ## [Unreleased]
 
+- Restore the consulted-vs-answered rule prose in the provider docblocks:
+  the S-myanimelist-22 refactor (be72f81) had reverted the reconciled
+  `sourceName()`/`supportedMediaTypes()` docblocks back to a bare name and an
+  "Anime only" claim contradicting the returned `['series', 'movie']`, so
+  `sourceName()` again states it is the exact string an admin adds to a
+  `metadata.provider_priority` list, and both docblocks now point at the same
+  rule — consultation is keyed to the item's media type and the shipped
+  movie/series defaults (`['tmdb', 'imdb']`) exclude `myanimelist`;
+  answering for a type is not the same as being consulted for it
+  (phlix-myanimelist-013, docs-only).
 - Wire the host PSR-3 logger at enable: `onEnable()` now resolves
   `LoggerInterface` from the container and calls `setLogger()`, so the
   previously dead `$this->logger?->` warning paths (unverified-TLS notice,

@@ -376,14 +376,43 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     // -------------------------------------------------------------------------
 
     /**
-     * The stable source name reported to the host.
+     * Canonical source name — the exact string an admin adds to a
+     * `metadata.provider_priority` list to make the host consult this source.
+     *
+     * The name appears in the host's default priority map ONLY under the
+     * `anime` entry (`['anidb', 'myanimelist', 'tvdb', 'fanart', 'local']`),
+     * and per {@see supportedMediaTypes()} that entry is inert for items:
+     * consultation is keyed to the ITEM's media type, and the shipped
+     * `movie`/`series` defaults are `['tmdb', 'imdb']`
+     * (`phlix-server/config/metadata.php`) — no `myanimelist`. Enabling the
+     * plugin without adding this name to those lists changes nothing on any
+     * lookup (see the README's "After enabling" section).
+     *
+     * @return non-empty-string Always `myanimelist`.
      */
     public function sourceName(): string
     {
         return MyanimelistMetadataProviderAdapter::SOURCE_NAME;
     }
+
     /**
-     * Anime only; see the MetadataSourceInterface contract.
+     * Media types MAL answers for.
+     *
+     * Anime is deliberately NOT its own media type: `anime` is not a member of
+     * the `media_items.type` ENUM (it is only a scanner/library label), so a
+     * source indexed under `anime` is never consulted by the host resolver —
+     * consultation is keyed to the ITEM's media type, and the shipped
+     * `movie`/`series` defaults are `['tmdb', 'imdb']`
+     * (`phlix-server/config/metadata.php`), which exclude `myanimelist`.
+     * Answering for a type is therefore not the same as being consulted for
+     * it: the host reaches this source only after an admin adds its name to
+     * those lists (see {@see sourceName()} and the README's "After enabling"
+     * section).
+     *
+     * MAL titles are stored as ordinary `series` (TV/OVA/ONA/special) or
+     * `movie` items; the provider answers for both and matches by title.
+     *
+     * @return list<non-empty-string> Always `['series', 'movie']`.
      */
     public function supportedMediaTypes(): array
     {

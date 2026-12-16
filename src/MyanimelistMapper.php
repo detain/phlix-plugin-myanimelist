@@ -289,8 +289,12 @@ final class MyanimelistMapper
      */
     public function extractAnimeName(string $filePath): ?string
     {
-        /** @var string $filename pathinfo() returns string|false, never null for PATHINFO_FILENAME */
-        $filename = pathinfo($filePath, PATHINFO_FILENAME) ?: '';
+        // pathinfo() with PATHINFO_FILENAME returns string|false at runtime
+        // (never null); the analyzer's stubs model a wider union, so narrow
+        // with is_string() instead of asserting the shape through a @var tag.
+        // A non-string lands on '' — exactly what the old `?: ''` produced.
+        $filenameComponent = pathinfo($filePath, PATHINFO_FILENAME);
+        $filename = is_string($filenameComponent) ? $filenameComponent : '';
 
         // Every strip coerces its result to string: preg_replace() returns
         // null only on a PCRE runtime error, and (string) null === '' —

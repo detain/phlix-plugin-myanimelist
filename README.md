@@ -62,7 +62,7 @@ self-reported version can cleanly separate the eras — raising the declared
 value is an open owner decision. On a 1.2.0–1.2.3 tagged host, an installed,
 configured, enabled plugin errors nothing and logs nothing — items simply
 never receive MAL-sourced metadata, because no code in those builds consults
-it. On a post-v1.2.3 build enabling is still not enough: see the
+it. On a post-v1.2.3 build enabling is what activates consultation: see the
 *After enabling* section below.
 
 ## Install
@@ -106,37 +106,43 @@ storing the credential and failing later on every request.
 
 ## After enabling
 
-**Enabling the plugin does not, by itself, change any lookup.** `onEnable`
-registers the provider with the host MetadataManager under the source name
-`myanimelist`, answering for the media types **`series`** and **`movie`** —
-anime titles live in libraries as ordinary `series`/`movie` items; `anime`
-is only a library/scanner label, never an item type.
+**Enabling the plugin is itself what activates background enrichment.**
+`onEnable` registers the provider with the host MetadataManager under the
+source name `myanimelist`, answering for the media types **`series`** and
+**`movie`** — anime titles live in libraries as ordinary `series`/`movie`
+items; `anime` is only a library/scanner label, never an item type. On any
+build carrying the consultation capability (above), the enricher then walks
+every source *registered* for a new item's type, so newly added `series` and
+`movie` items do receive MAL requests and MAL-sourced gap-fill.
 
-Whether the host then consults the plugin is decided by the
-`metadata.provider_priority` setting: an ordered list of source names per
-media type. **The shipped default excludes `myanimelist` — the `movie` and
-`series` lists are both `["tmdb", "imdb"]`.** The default `anime` list does
-name `myanimelist`, but because no media item ever has the `anime` type,
-that list is never consulted. So on a stock server an enabled, correctly
-configured MAL plugin stays silent: no requests, no errors, no
-MAL-sourced fields.
+`metadata.provider_priority` — an ordered list of source names per media
+type — does **not** gate that consultation, and the shipped defaults (the
+`movie` and `series` lists are both `["tmdb", "imdb"]`, which exclude
+`myanimelist`) change nothing about it. The setting only sequences plugin
+sources that are already registered, and it does so below the built-ins: the
+resolver merges plugin records **under** TMDb/IMDb, so plugin data fills only
+the fields the built-ins leave empty. The default `anime` list does name
+`myanimelist`, but because no media item ever has the `anime` type, that
+entry is inert.
 
-To have the plugin consulted, an admin adds its name to the lists items
-actually use:
+To order MAL against the *other plugin* sources (anidb, omdb, …), an admin
+adds its name to the lists items actually use:
 
 1. In the Phlix admin UI, open **Settings → Metadata** — the
    `metadata.provider_priority` control (*Metadata provider priority*).
-2. Add `"myanimelist"` to the `movie` and/or `series` list. List position is
-   consultation order: the resolver walks each list top-to-bottom and takes
-   the first non-empty value per field, so placing the name before `tmdb`
-   prefers MAL, while appending it last uses MAL as a fallback for fields
-   TMDb/IMDb leave empty (the common anime case).
+2. Add `"myanimelist"` to the `movie` and/or `series` list. Position decides
+   which listed plugin is consulted first; registered plugins the list does
+   not name are still consulted afterwards. **No position outranks a
+   built-in provider:** placing the name before `tmdb` does not prefer MAL
+   for any field TMDb supplies, because plugin records merge under the
+   built-ins.
 3. Save. An override **replaces** the default list of every type it names
    outright (types it does not name keep their defaults), and the priority
    map is resolved once per worker — changes take effect after a server
    restart.
 
-Minimal override (MAL consulted after the defaults, both types):
+Minimal override (MAL named on both types — position matters only against
+the other plugin names):
 
 ```json
 {
@@ -145,8 +151,8 @@ Minimal override (MAL consulted after the defaults, both types):
 }
 ```
 
-Consultation is additionally gated by the server build's capability: even on
-the priority list, the plugin answers nothing on tagged 1.2.x hosts — see the
+Enrichment is additionally gated by the server build's capability: even a
+registered plugin answers nothing on tagged 1.2.x hosts — see the
 *Phlix server (capability)* note under Runtime requires.
 
 ## How It Works

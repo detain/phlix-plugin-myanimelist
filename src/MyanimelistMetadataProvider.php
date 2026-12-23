@@ -377,16 +377,23 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
     /**
      * Canonical source name — the exact string an admin adds to a
-     * `metadata.provider_priority` list to make the host consult this source.
+     * `metadata.provider_priority` list to sequence this source among the
+     * other plugin sources.
      *
-     * The name appears in the host's default priority map ONLY under the
-     * `anime` entry (`['anidb', 'myanimelist', 'tvdb', 'fanart', 'local']`),
-     * and per {@see supportedMediaTypes()} that entry is inert for items:
-     * consultation is keyed to the ITEM's media type, and the shipped
-     * `movie`/`series` defaults are `['tmdb', 'imdb']`
-     * (`phlix-server/config/metadata.php`) — no `myanimelist`. Enabling the
-     * plugin without adding this name to those lists changes nothing on any
-     * lookup (see the README's "After enabling" section).
+     * Registration, not the priority list, is what makes the host consult
+     * this source: `onEnable` registers the name and the background
+     * enricher then consults it for newly added items regardless of the
+     * lists. The name appears in the host's default priority map ONLY under
+     * the `anime` entry (`['anidb', 'myanimelist', 'tvdb', 'fanart',
+     * 'local']`), and per {@see supportedMediaTypes()} that entry is inert
+     * for items: consultation is keyed to the ITEM's media type, and the
+     * shipped `movie`/`series` defaults are `['tmdb', 'imdb']`
+     * (`phlix-server/config/metadata.php`) — no `myanimelist`. Absence from
+     * those lists changes only the plugin-vs-plugin consult order (listed
+     * names first, remaining registered sources after), never whether this
+     * source is reached, and no position outranks the built-in providers —
+     * plugin records always merge under theirs (see the README's "After
+     * enabling" section).
      *
      * @return non-empty-string Always `myanimelist`.
      */
@@ -404,9 +411,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * consultation is keyed to the ITEM's media type, and the shipped
      * `movie`/`series` defaults are `['tmdb', 'imdb']`
      * (`phlix-server/config/metadata.php`), which exclude `myanimelist`.
-     * Answering for a type is therefore not the same as being consulted for
-     * it: the host reaches this source only after an admin adds its name to
-     * those lists (see {@see sourceName()} and the README's "After enabling"
+     * Answering for a type is not the same as being named in its priority
+     * list: once the plugin is enabled, the host reaches this source for
+     * new items of a type it supports — registration, not
+     * `metadata.provider_priority`, is the gate — and the lists only
+     * sequence it against the other plugin sources (see
+     * {@see sourceName()} and the README's "After enabling"
      * section).
      *
      * MAL titles are stored as ordinary `series` (TV/OVA/ONA/special) or

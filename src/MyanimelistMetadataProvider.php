@@ -430,6 +430,13 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
     /**
      * MetadataSourceInterface search: ranked candidates for a title query.
+     *
+     * Rows are the adapter's rows with the host-triad gates applied (a usable
+     * external id is mandatory). A `title` the adapter omitted stays omitted
+     * here — see the absent-not-null note in the loop below
+     * (phlix-myanimelist-047).
+     *
+     * @return array<int, array{id: non-empty-string, title?: string, overview?: string, poster_path?: string, score?: int}>
      */
     public function search(string $query, array $options = []): array
     {
@@ -439,8 +446,17 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             if (!is_string($id) || $id === '') {
                 continue; // a usable external id is mandatory for the host triad
             }
-            /** @var array{id: non-empty-string, title: string, overview?: string, poster_path?: string, score?: int} $entry */
-            $entry = ['id' => $id, 'title' => (string) ($row['title'] ?? '')];
+            /** @var array{id: non-empty-string, title?: string, overview?: string, poster_path?: string, score?: int} $entry */
+            $entry = ['id' => $id];
+            // Absent-not-null (phlix-myanimelist-047): the adapter leaves the
+            // key off a row whose title never resolved (phlix-myanimelist-029
+            // forbids persisting the query, -006 the present-empty shape), and
+            // the former `(string) ($row['title'] ?? '')` re-materialized that
+            // absence as `''` one frame later — which the host's
+            // asNullableString reads back as "has title". Carry the absence.
+            if (isset($row['title']) && is_string($row['title']) && $row['title'] !== '') {
+                $entry['title'] = $row['title'];
+            }
             if (isset($row['overview']) && is_string($row['overview'])) {
                 $entry['overview'] = $row['overview'];
             }

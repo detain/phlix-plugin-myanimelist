@@ -118,8 +118,10 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
      *         Zero or one search result by default; ranked best-first with a
      *         `score` per row when `candidates` is set (head row enriched
      *         exactly like the default result). The `title` key is absent
-     *         ONLY on the details-blip stub row (resolved id, empty details)
-     *         — never a placeholder (phlix-myanimelist-029); the host fills
+     *         wherever no MAL-sourced title resolved — the details-blip stub
+     *         row (resolved id, empty details) AND a details map that carries
+     *         no usable title alike — never the query string and never any
+     *         other placeholder (phlix-myanimelist-029/-011); the host fills
      *         the display title from its own metadata per the absent-vs-null
      *         shape law (phlix-myanimelist-006).
      */
@@ -162,8 +164,18 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
 
         $result = [
             'id'    => (string) $malId,
-            'title' => self::stringOr($details['title'] ?? null, $query),
         ];
+
+        // Absent-not-null (phlix-myanimelist-011): the details map is the only
+        // legitimate title source here. When MAL's record carries no usable
+        // title, the key stays off the row — the query string is a search
+        // input, not metadata, and writing it as `title` is exactly the
+        // persistence the 029 law forbids. The host fills the display title
+        // from its own metadata (phlix-myanimelist-006).
+        $title = self::usableTitle($details['title'] ?? null);
+        if ($title !== null) {
+            $result['title'] = $title;
+        }
 
         $overview = $details['overview'] ?? null;
         if (is_string($overview) && $overview !== '') {
@@ -215,7 +227,10 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
      * @param string $query Search query (e.g. anime title).
      * @param int    $limit Upper bound on returned rows.
      *
-     * @return list<array{id: string, title: string, score: int, overview?: string, poster_path?: string}>
+     * @return list<array{id: string, title?: string, score: int, overview?: string, poster_path?: string}>
+     *         Head row first, best-scored runner-ups after it. `title` is
+     *         absent on a head row whose MAL node and details map both fail to
+     *         carry one (phlix-myanimelist-011).
      */
     private function searchCandidates(string $query, int $limit): array
     {
@@ -227,13 +242,18 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
         $head = $candidates[0];
         $details = $this->provider->fetchAnimeMetadata($head['id']);
 
-        $result = [
-            'id'    => (string) $head['id'],
-            'title' => $head['title'] !== ''
-                ? $head['title']
-                : self::stringOr($details['title'] ?? null, $query),
-            'score' => $head['score'],
-        ];
+        // Same absent-not-null posture as the default row (phlix-myanimelist-011):
+        // the title is MAL's advertised node title, else the details map's, and
+        // the key stays off the row when neither resolves — the query string is
+        // never a title fallback. Built in this order so the frozen head shape
+        // (id, title, overview, poster_path, score) survives the omit arm.
+        $result = ['id' => (string) $head['id']];
+
+        $headTitle = self::usableTitle($head['title'] ?? null)
+            ?? self::usableTitle($details['title'] ?? null);
+        if ($headTitle !== null) {
+            $result['title'] = $headTitle;
+        }
 
         $overview = $details['overview'] ?? null;
         if (is_string($overview) && $overview !== '') {
@@ -244,6 +264,8 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
         if (is_string($poster) && $poster !== '') {
             $result['poster_path'] = $poster;
         }
+
+        $result['score'] = $head['score'];
 
         $rows = [$result];
         foreach (array_slice($candidates, 1) as $candidate) {
@@ -344,10 +366,15 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
     }
 
     /**
-     * Return $value as a non-empty string, otherwise the fallback.
+     * Return $value as a usable display title, or null when it does not resolve.
+     *
+     * The null answer is what makes the row OMIT the key: there is no fallback
+     * string to hand back, because the only candidates for a fallback are the
+     * user's query (never metadata — phlix-myanimelist-029) and '' (a present
+     * key the host reads as "has title" — phlix-myanimelist-006/-011).
      */
-    private static function stringOr(mixed $value, string $fallback): string
+    private static function usableTitle(mixed $value): ?string
     {
-        return (is_string($value) && trim($value) !== '') ? $value : $fallback;
+        return (is_string($value) && trim($value) !== '') ? $value : null;
     }
 }

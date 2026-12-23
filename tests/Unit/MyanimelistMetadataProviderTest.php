@@ -2911,6 +2911,68 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->assertArrayNotHasKey('poster_path', $result[0]);
     }
 
+    /**
+     * S-mal-009 end-to-end pin (phlix-myanimelist-047): when the adapter
+     * deliberately omits the title (details hop blips — the 029 stub row), the
+     * MetadataSourceInterface search() wrapper must NOT re-materialize it as
+     * `''`. The former `(string) ($row['title'] ?? '')` undid the absence one
+     * frame later, and the host's asNullableString reads an empty string as
+     * "has title". The key stays off the row all the way to the host.
+     */
+    public function test_search_wrapper_preserves_absent_title_on_details_blip(): void
+    {
+        $provider = new class(['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            protected function httpGetJson(string $url): ?array
+            {
+                if (str_contains($url, '/anime?q=')) {
+                    return [
+                        'data' => [['node' => ['id' => 42, 'title' => 'Trigun', 'alternative_titles' => []]]],
+                    ];
+                }
+                // Details hop blips (the transient-failure shape): no result.
+                return null;
+            }
+        };
+
+        $result = $provider->search('Trigun');
+
+        $this->assertSame([['id' => '42']], $result);
+        $this->assertArrayNotHasKey('title', $result[0]);
+        $this->assertStringNotContainsString('Trigun', json_encode($result));
+    }
+
+    /**
+     * Companion arm: a resolved details map whose MAL title is blank keeps the
+     * row title-less through the wrapper too — the resolved overview still
+     * rides, the query never leaks in as a placeholder.
+     */
+    public function test_search_wrapper_omits_title_when_details_title_blank(): void
+    {
+        $provider = new class(['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            protected function httpGetJson(string $url): ?array
+            {
+                if (str_contains($url, '/anime?q=')) {
+                    return [
+                        'data' => [['node' => ['id' => 77, 'title' => 'Trigun', 'alternative_titles' => []]]],
+                    ];
+                }
+                return [
+                    'id' => 77,
+                    'title' => '',
+                    'synopsis' => 'A one-armed gunslinger.',
+                ];
+            }
+        };
+
+        $result = $provider->search('Trigun');
+
+        $this->assertCount(1, $result);
+        $this->assertSame('77', $result[0]['id']);
+        $this->assertArrayNotHasKey('title', $result[0]);
+        $this->assertSame('A one-armed gunslinger.', $result[0]['overview']);
+        $this->assertStringNotContainsString('Trigun', json_encode($result));
+    }
+
     // -------------------------------------------------------------------------
     // Fixtures
     // -------------------------------------------------------------------------

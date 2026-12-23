@@ -415,34 +415,42 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
     }
 
     // -------------------------------------------------------------------------
-    // stringOr (private static helper)
+    // usableTitle (private static helper)
     // -------------------------------------------------------------------------
 
-    #[DataProvider('stringOrProvider')]
-    public function test_string_or(mixed $value, string $fallback, string $expected): void
+    /**
+     * The helper behind the absent-not-null title posture
+     * (phlix-myanimelist-011): it answers a resolved MAL title or null, and
+     * null is what makes the caller OMIT the key. There is deliberately no
+     * fallback argument — the only string ever offered as a fallback was the
+     * user's query, which the 029 law forbids persisting as metadata.
+     */
+    #[DataProvider('usableTitleProvider')]
+    public function test_usable_title(mixed $value, ?string $expected): void
     {
         $reflection = new \ReflectionClass(MyanimelistMetadataProviderAdapter::class);
-        $method = $reflection->getMethod('stringOr');
+        $method = $reflection->getMethod('usableTitle');
         $method->setAccessible(true);
 
-        $result = $method->invoke(null, $value, $fallback);
+        $result = $method->invoke(null, $value);
 
         $this->assertSame($expected, $result);
     }
 
     /**
-     * @return array<string, array{mixed, string, string}>
+     * @return array<string, array{mixed, string|null}>
      */
-    public static function stringOrProvider(): array
+    public static function usableTitleProvider(): array
     {
         return [
-            'non-empty string returns value' => ['hello', 'fallback', 'hello'],
-            'empty string returns fallback' => ['', 'fallback', 'fallback'],
-            'null returns fallback' => [null, 'fallback', 'fallback'],
-            'zero returns fallback' => [0, 'fallback', 'fallback'],
-            'false returns fallback' => [false, 'fallback', 'fallback'],
-            'int returns fallback' => [42, 'fallback', 'fallback'],
-            'whitespace only returns fallback' => ['   ', 'fallback', 'fallback'],
+            'non-empty string returns value' => ['hello', 'hello'],
+            'padded string returns value untouched' => ['  Trigun  ', '  Trigun  '],
+            'empty string is unresolved' => ['', null],
+            'whitespace only is unresolved' => ['   ', null],
+            'null is unresolved' => [null, null],
+            'zero is unresolved' => [0, null],
+            'false is unresolved' => [false, null],
+            'int is unresolved' => [42, null],
         ];
     }
 
@@ -512,6 +520,102 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         // Id-only row: title absent, and the query string never leaks in.
         $this->assertSame([['id' => '42']], $result);
         $this->assertArrayNotHasKey('title', $result[0]);
+        $this->assertStringNotContainsString('Trigun', json_encode($result));
+    }
+
+    /**
+     * Conviction pin (phlix-myanimelist-011): the details-resolved arm had the
+     * same violation as the stub arm legislated away by 029 — when MAL's record
+     * carries no usable title, `stringOr($details['title'], $query)` wrote the
+     * raw search query into a persisted `title`. The row now omits the key and
+     * the query never appears anywhere in the payload.
+     */
+    public function test_search_omits_title_when_details_resolve_without_one(): void
+    {
+        $provider = $this->makeProviderWithProbe([
+            'https://api.myanimelist.net/v2/anime?q=' => [
+                'data' => [['node' => ['id' => 77, 'title' => 'Trigun', 'alternative_titles' => []]]],
+            ],
+            // Details resolve but MAL's `title` is blank — mapToMetadataReturn
+            // drops the empty value, so the map reaching the adapter has no
+            // usable title while overview/poster do resolve.
+            'https://api.myanimelist.net/v2/anime/77' => [
+                'id' => 77,
+                'title' => '',
+                'main_picture' => ['large' => 'https://example.com/trigun.jpg'],
+                'synopsis' => 'A one-armed gunslinger.',
+            ],
+        ]);
+
+        $adapter = new MyanimelistMetadataProviderAdapter($provider);
+        $result = $adapter->search('Trigun');
+
+        $this->assertCount(1, $result);
+        $this->assertSame('77', $result[0]['id']);
+        $this->assertArrayNotHasKey('title', $result[0]);
+        // The enrichment that DID resolve still rides the row.
+        $this->assertSame('A one-armed gunslinger.', $result[0]['overview']);
+        $this->assertSame('https://example.com/trigun.jpg', $result[0]['poster_path']);
+        // And the query string is nowhere in the payload — no placeholder leak.
+        $this->assertStringNotContainsString('Trigun', json_encode($result));
+    }
+
+    /**
+     * Companion arm to the pin above: a whitespace-only MAL title is
+     * unresolved too (the trim in usableTitle), so the key is omitted rather
+     * than a blank string reaching the host as "has title".
+     */
+    public function test_search_omits_title_when_details_title_is_whitespace(): void
+    {
+        $provider = $this->makeProviderWithProbe([
+            'https://api.myanimelist.net/v2/anime?q=' => [
+                'data' => [['node' => ['id' => 78, 'title' => 'Trigun', 'alternative_titles' => []]]],
+            ],
+            'https://api.myanimelist.net/v2/anime/78' => [
+                'id' => 78,
+                'title' => '   ',
+                'synopsis' => 'Vague whitespace record.',
+            ],
+        ]);
+
+        $adapter = new MyanimelistMetadataProviderAdapter($provider);
+        $result = $adapter->search('Trigun');
+
+        $this->assertCount(1, $result);
+        $this->assertSame('78', $result[0]['id']);
+        $this->assertArrayNotHasKey('title', $result[0]);
+        $this->assertStringNotContainsString('Trigun', json_encode($result));
+    }
+
+    /**
+     * The candidates seam carries the same posture (phlix-myanimelist-011,
+     * Adapter :234): a head whose advertised node title is blank falls to the
+     * details map's title, and when that blips too the key is omitted — the
+     * query is never written as the head's title. The node still clears the
+     * scorer's floor through its exact synonym, so this is a reachable row.
+     */
+    public function test_search_candidates_head_omits_unresolved_title(): void
+    {
+        $provider = $this->makeProviderWithProbe([
+            'https://api.myanimelist.net/v2/anime?q=' => [
+                'data' => [[
+                    'node' => [
+                        'id' => 88,
+                        'title' => '',
+                        'alternative_titles' => ['en' => 'Trigun'],
+                    ],
+                ]],
+            ],
+            'https://api.myanimelist.net/v2/anime/88' => null, // details blip
+        ]);
+
+        $adapter = new MyanimelistMetadataProviderAdapter($provider);
+        $result = $adapter->search('Trigun', ['candidates' => true]);
+
+        $this->assertCount(1, $result);
+        $this->assertSame('88', $result[0]['id']);
+        $this->assertArrayNotHasKey('title', $result[0]);
+        $this->assertSame(1000, $result[0]['score']);
         $this->assertStringNotContainsString('Trigun', json_encode($result));
     }
 

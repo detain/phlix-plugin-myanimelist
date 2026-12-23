@@ -1,11 +1,39 @@
 # Ticket-ID legend
 
-One-line index of the internal ticket IDs (`PG-###`, `MAL-##`, `item-5c3`)
-cited across this repo's prose — package code (`src/`), tests (`tests/`),
-GitHub workflow files (`.github/workflows/`), and helper scripts
-(`scripts/`). The IDs name the review/plan items that drove each behavior;
+One-line index of the internal ticket IDs cited across this repo's prose —
+package code (`src/`), tests (`tests/`), GitHub workflow files
+(`.github/workflows/`), helper scripts (`scripts/`), `README.md` and
+`CHANGELOG.md`. The IDs name the review/plan items that drove each behavior;
 the code comments remain the operative documentation. A per-file pointer
 lives in `MyanimelistMetadataProvider`'s class docblock.
+
+## Namespaces
+
+Three families track this plugin's review lineage, and a bare number does not
+say which family it belongs to:
+
+| Family | What it names | Cited in |
+|--------|---------------|----------|
+| `PG-###`, `MAL-##`, `item-5c3` | estate / server-side review items | `src/`, `tests/`, `.github/workflows/`, `scripts/` |
+| `S-myanimelist-NN` | plan-step ordinals, as they landed in commit subjects | `src/`, `tests/`, `CHANGELOG.md` |
+| `phlix-myanimelist-NNN` | finding IDs of the review generation that drove the step | `src/`, `tests/`, `README.md`, `CHANGELOG.md` |
+
+`S-myanimelist-NN` and `phlix-myanimelist-NNN` are two ledgers, not two
+spellings of one number: the ordinal that labels a landed step is not the
+finding that motivated it, and later review generations have reused bare
+ordinals for different items. A number match against another ledger is
+therefore not evidence of identity — every row below states what the ID means
+**as it is cited in this repo's prose**. One drift of this kind is already on
+record here: `CHANGELOG.md` called be72f81 "the S-myanimelist-22 refactor"
+while that commit's subject reads `[S-myanimelist-23]` (corrected forward in a
+dated erratum beside the entry).
+
+A fourth, shorter form appears where a *step* rather than a finding is meant:
+`S-mal-NNN`, the current board's step id for this repo (e.g. `S-mal-017` at
+`tests/Unit/MyanimelistHostContractPinsTest.php:20`). It is not indexed here;
+its ledger is the review queue, not this checkout.
+
+## `PG-###` / `MAL-##` / `item-5c3` — estate and server review items
 
 | ID | Topic |
 |----|-------|
@@ -34,3 +62,73 @@ lives in `MyanimelistMetadataProvider`'s class docblock.
 | MAL-15 | Body-cap warnings keep three distinct phrasings (declared Content-Length vs stream size vs bytes read) and render sizes as human-readable `N,NNN,NNN-byte (M MiB)` rather than raw digit runs. |
 | MAL-18 | `scripts/add-copyright-headers.py` splits camelCase per path segment before capitalising generated file titles. |
 | item-5c3 | The `plan_plugins` boot-I/O landmine (the 2026-07-18 production revert in the sibling plugin line): `onEnable()` must do zero network I/O and never block every resident worker at boot. |
+
+## `S-myanimelist-NN` — plan-step ordinals
+
+The ordinal a step carried when it landed, as it reads in that step's commit
+subject. `git log --grep='S-myanimelist-NN'` resolves each row to its carrier
+commit(s).
+
+| ID | Topic |
+|----|-------|
+| S-myanimelist-01 | Enable-time lifecycle batch: host PSR-3 logger wired at `onEnable()`, registration last-mile throw contained, pooled client dropped on disable (findings phlix-myanimelist-003/-019/-027; group header in `tests/Unit/MyanimelistMetadataProviderTest.php`). |
+| S-myanimelist-03 | Monotonic clock (`hrtime`) base for all measured intervals + timing-test hardening (`84f2318`; with phlix-myanimelist-033: the HTTP-date `Retry-After` leg bridges epoch-to-epoch before joining the monotonic base). |
+| S-myanimelist-04 | Bound cache residency, tombstone 404s, evict by usage (`22eec5f`; findings phlix-myanimelist-004/-023/-024; group header in `tests/Unit/MyanimelistMetadataProviderTest.php`). |
+| S-myanimelist-06 | `getDetails()` emits resolved keys only — absent, never present-null (`d4c17ef`); the shape law the adapter's id-only stub row obeys. |
+| S-myanimelist-08 | Pin the 503 `Retry-After` back-off end-to-end + the six-arm coverage ledger (`2f5db53`; findings phlix-myanimelist-009/-035). |
+| S-myanimelist-09 | 2026-12-02 guard-test closes: Codacy upload-gate pin + `test_snake_case` rename + rules-doc sync in `SecurityAuditCheckTest` (`578a61b`; findings phlix-myanimelist-010/-031/-036). |
+| S-myanimelist-11 | Page-walk title search to the 100×3-page budget and expose the ranked `candidates` seam (`3175cc1`, carrier merged via `30c3e09`; finding phlix-myanimelist-012). |
+| S-myanimelist-15 | HTTPS-only scheme allowlist on mapper image URLs (`9d5facb`; finding phlix-myanimelist-022). |
+| S-myanimelist-19 | Host-contract stub drift tripwire (`8e93cfe`; findings phlix-myanimelist-034/-051). |
+| S-myanimelist-20 | Provider docblock prose truth + this ticket-ID legend (`cf6eb5a`, fix1 `b72a96c`; findings phlix-myanimelist-026/-037/-039/-043/-044/-045). |
+| S-myanimelist-22 | Reconcile then restore the consulted-vs-answered rule prose in the `sourceName()`/`supportedMediaTypes()` docblocks (`dcd0a4a`, r1 `134be68`, restore after the S-23 decomposition reverted it `9be9981`; finding phlix-myanimelist-013). |
+| S-myanimelist-23 | Decompose the provider monolith into transport/scorer/mapper collaborators (`be72f81`; finding phlix-myanimelist-049). |
+
+## `phlix-myanimelist-NNN` — review findings
+
+Finding IDs of the review generation(s) that drove the steps above, as cited
+in `src/`, `tests/`, `README.md` and `CHANGELOG.md` prose. Topics state what
+each ID means **at its citation sites in this repo**; later review
+generations have reused some bare ordinals for different items, and those
+ledgers are not cross-referenced here.
+
+| ID | Topic |
+|----|-------|
+| phlix-myanimelist-001 | Coroutine-regime gate: credential-dispensing waits refuse (fail-fast) unless the hook-able regime is detected; regime re-measured on (re-)enable. |
+| phlix-myanimelist-003 | Wire the host PSR-3 logger at enable: `onEnable()` resolves `LoggerInterface` and calls `setLogger()` so the warning paths reach the log. |
+| phlix-myanimelist-004 | Cache TTL bounds freshness, not residency: entry count + retained decoded size are what get capped (the raw-body cap alone cannot keep one 2xx from pinning memory). |
+| phlix-myanimelist-005 | Single-flight coalescing: concurrent lookups of one cold URL share a single request (flight registered synchronously before the first yield; belt re-check after the limiter sleep). |
+| phlix-myanimelist-006 | Shape law: resolved keys only — a value the provider could not resolve is ABSENT, never present-null and never a placeholder. |
+| phlix-myanimelist-007 | Test-probe law: a fixture request that matches no probe key throws — it must never ride the transport down to a silent-null result vacuously. |
+| phlix-myanimelist-008 | Zero-request conviction for id-guard bypass arms: a recording fake makes a bypassed guard surface as a counted HTTP request, not an empty result. |
+| phlix-myanimelist-009 | A 503 must record its `Retry-After` back-off end-to-end (and non-finite values fall back to the default interval, never `Timer::sleep(INF)`). |
+| phlix-myanimelist-010 | Codacy upload-gate pin: the phpunit job's upload step keeps its fail-closed enable switch + same-repo predicate, and no `continue-on-error` anywhere in the job. |
+| phlix-myanimelist-011 | Best-match floor in the scorer: only a confident title match survives (score, length and door halves). |
+| phlix-myanimelist-012 | Search window + paging: request MAL's 100-entry window, walk same-host `paging.next` within the page budget, and expose the ranked `candidates` option while default callers keep the zero-or-one shape. |
+| phlix-myanimelist-013 | Docs-only: the consulted-vs-answered rule prose in the `sourceName()`/`supportedMediaTypes()` docblocks (what S-myanimelist-22 restored). |
+| phlix-myanimelist-017 | Id width cap: a 30-digit run is refused, not cast to `PHP_INT_MAX` and fetched anyway. |
+| phlix-myanimelist-018 | Id laundering gate: `is_numeric` admitted INF/saturating/negative junk onto the canonical-id path; the digit check is anchored instead. |
+| phlix-myanimelist-019 | Registration last mile: a throw from `$container->get()`/`registerProvider()` is logged as a scrubbed warning and swallowed — plugin boot stays alive in every resident worker. |
+| phlix-myanimelist-022 | HTTPS-only scheme allowlist on mapper image URLs; the same posture binds the scorer's `paging.next` follow (no client-id leak to another origin). |
+| phlix-myanimelist-023 | 404 tombstones: one 404 parks a short negative cache answering absence at zero cost; ONLY 404 parks (429/503 never do), and tombstones die with the positive cache. |
+| phlix-myanimelist-024 | LRU touch on read: a cache hit re-inserts its entry, so eviction order tracks USE, not insertion. |
+| phlix-myanimelist-025 | Native coroutine await on the hook-able regime: zero poll ticks consumed; two wait topologies selected per call, with a belt if the probes mislead. |
+| phlix-myanimelist-026 | Rate-limit prose must state the aggregate honestly: the limiter is process-local, so an N-worker pool presents roughly N/s against MAL (~14 workers at estate defaults). |
+| phlix-myanimelist-027 | Drop the pooled HTTP client on disable: `onDisable()` nulls `$httpClient` so a re-enable rebuilds a fresh transport. |
+| phlix-myanimelist-029 | Details-blip stub carries the resolved `id` ONLY — never the user's search query as display title. |
+| phlix-myanimelist-030 | Hard decimal-digit cap constant for accepted MAL ids. |
+| phlix-myanimelist-031 | `test_snake_case` method rename in the guard suite (mechanical, zero assertions moved). |
+| phlix-myanimelist-032 | `DETAIL_FIELDS` — the load-bearing host-contract vocabulary — gets its test pins (`tests/Unit/MyanimelistHostContractPinsTest.php`). |
+| phlix-myanimelist-033 | Monotonic-base deadline math survives clock steps (the HTTP-date `Retry-After` branch measures epoch-to-epoch before bridging). |
+| phlix-myanimelist-034 | Host-contract stub drift tripwire: the stub-vs-server signature comparison that keeps the test stub honest (coordinate pinned; drift on either side reddens). |
+| phlix-myanimelist-035 | Coverage arm ledger: the six uncovered arms exercised by named tests (no `@codeCoverageIgnore` needed). |
+| phlix-myanimelist-036 | `.claude/rules/testing.md` coverage-upload claim corrected to mirror README and workflow (gated, fail-closed, same-repo only). |
+| phlix-myanimelist-037 | Protocol note must show the fields param `buildSearchUrl()` really sends and the 3-page `SEARCH_MAX_PAGES` budget. |
+| phlix-myanimelist-039 | `onEnable()` docblock reflects boot-time activation reality (server `73b51cdb` merged, no released tag carries it) instead of stale future tense. |
+| phlix-myanimelist-043 | Every bare `CLAUDE.md` citation qualified to `phlix-server/CLAUDE.md` (with -044: both findings drove the one qualification pass). |
+| phlix-myanimelist-044 | Second member of the bare-`CLAUDE.md`-citation pair qualified to `phlix-server/CLAUDE.md` (with -043). |
+| phlix-myanimelist-045 | Create this ticket-ID legend (`docs/tickets.md`). |
+| phlix-myanimelist-049 | Decompose the provider into `MyanimelistTransport`/`MyanimelistScorer`/`MyanimelistMapper`, keeping the public surface and every reflection-pinned seam as a delegating contract (landed as S-myanimelist-23). |
+| phlix-myanimelist-050 | Single-flight covers the adapter's TWO-HOP path: `search()` = `findIdByTitle` then details, coalesced between the cold-cache check and the response. |
+| phlix-myanimelist-051 | The stub's promised "byte-for-byte in sync" with the host interface is enforced, not prose-only (with -034). |
+| phlix-myanimelist-065 | The three ID families conflate and this legend indexed only one of them: cross-index all of them, and correct the CHANGELOG's mislabeled decomposition ticket by append-only erratum (landed as S-mal-027). |

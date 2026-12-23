@@ -16,6 +16,16 @@ from git tags.
   movie/series defaults (`['tmdb', 'imdb']`) exclude `myanimelist`;
   answering for a type is not the same as being consulted for it
   (phlix-myanimelist-013, docs-only).
+  - [S-myanimelist-23 erratum] 2026-12-23 — label correction, append-only
+    per the verbatim-history law (the text above stays exactly as landed):
+    this entry calls be72f81 "the S-myanimelist-22 refactor", but that
+    commit's subject reads `[S-myanimelist-23]` (the provider
+    decomposition, finding phlix-myanimelist-049); S-myanimelist-22 is the
+    consulted-vs-answered docblock-restore step this entry describes
+    (dcd0a4a / 134be68 / 9be9981). Reading corrected: "the
+    [S-myanimelist-23] refactor (be72f81) had reverted the reconciled …
+    docblocks". Cross-index of both ID families: docs/tickets.md
+    (phlix-myanimelist-065, docs-only).
 - Wire the host PSR-3 logger at enable: `onEnable()` now resolves
   `LoggerInterface` from the container and calls `setLogger()`, so the
   previously dead `$this->logger?->` warning paths (unverified-TLS notice,

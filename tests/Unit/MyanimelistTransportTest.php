@@ -2079,9 +2079,13 @@ final class MyanimelistTransportTest extends TestCase
             /** @var array<int, string> */
             public array $rows = [];
 
+            /** @var array<int, array<string, mixed>> */
+            public array $contexts = [];
+
             public function log($level, \Stringable|string $message, array $context = []): void
             {
                 $this->rows[] = (string) $message;
+                $this->contexts[] = $context;
             }
         };
         $provider->setLogger($logger);
@@ -2093,12 +2097,50 @@ final class MyanimelistTransportTest extends TestCase
             $ticks++;
         });
 
+        // phlix-myanimelist-034: pin the net itself — the double must record
+        // PSR-3 context, or the leak assertion below would pass vacuously.
+        $logger->debug('context-capture-probe', ['canary' => 'ctx-canary']);
+        $this->assertContains(['canary' => 'ctx-canary'], $logger->contexts, 'the logger double must capture the context array, not just the message');
+
         $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'), 'a transport throw on the awaited leg answers no-result like every other failure');
         $this->assertSame(0, $ticks, 'the throw leg returns from the await branch — it must never reach the poll loop');
         $this->assertNotEmpty(array_filter(
             $logger->rows,
             static fn (string $row): bool => str_starts_with($row, 'MAL API transport error:')
         ), 'the scrubbed transport reason must be logged for operators');
+        $this->assertNoLogRecordLeaks($logger->rows, $logger->contexts, 'test-id');
+    }
+
+    /**
+     * phlix-myanimelist-034 (S-mal-018): the log-leak net. The client_id is
+     * classified secret in the README settings table, and header values are
+     * exactly what lands in PSR-3 context arrays — so the net must read BOTH
+     * halves of every record. A future `->debug('…', ['client_id' =>
+     * $this->clientId])` reddens this assertion in every test that wires a
+     * context-capturing double.
+     *
+     * @param array<int, string>               $rows     Captured messages.
+     * @param array<int, array<string, mixed>> $contexts Captured PSR-3 contexts.
+     */
+    private function assertNoLogRecordLeaks(array $rows, array $contexts, string $secret): void
+    {
+        $this->assertNotSame('', $secret, 'the leak net is vacuous without a planted secret');
+
+        foreach ($rows as $row) {
+            $this->assertStringNotContainsString(
+                $secret,
+                $row,
+                'a log message must never embed the client_id secret'
+            );
+        }
+
+        foreach ($contexts as $context) {
+            $this->assertStringNotContainsString(
+                $secret,
+                print_r($context, true),
+                'a PSR-3 context array must never carry the client_id secret'
+            );
+        }
     }
 
     /**
@@ -2140,9 +2182,13 @@ final class MyanimelistTransportTest extends TestCase
             /** @var array<int, string> */
             public array $rows = [];
 
+            /** @var array<int, array<string, mixed>> */
+            public array $contexts = [];
+
             public function log($level, \Stringable|string $message, array $context = []): void
             {
                 $this->rows[] = (string) $message;
+                $this->contexts[] = $context;
             }
         };
         $provider->setLogger($logger);
@@ -2154,6 +2200,11 @@ final class MyanimelistTransportTest extends TestCase
             $ticks++;
         });
 
+        // phlix-myanimelist-034: pin the net itself — the double must record
+        // PSR-3 context, or the leak assertion below would pass vacuously.
+        $logger->debug('context-capture-probe', ['canary' => 'ctx-canary']);
+        $this->assertContains(['canary' => 'ctx-canary'], $logger->contexts, 'the logger double must capture the context array, not just the message');
+
         $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
         $this->assertSame(1, $observed->requests, 'exactly one request issued — the belt fires once, not a retry storm');
         $this->assertSame(0, $ticks, 'a divergent vendor return must not drop the caller into the poll loop');
@@ -2161,6 +2212,7 @@ final class MyanimelistTransportTest extends TestCase
             $logger->rows,
             static fn (string $row): bool => str_starts_with($row, 'MAL API native await resolved without a Response')
         ));
+        $this->assertNoLogRecordLeaks($logger->rows, $logger->contexts, 'test-id');
     }
 
     /**

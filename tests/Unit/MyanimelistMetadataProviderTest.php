@@ -182,6 +182,92 @@ final class MyanimelistMetadataProviderTest extends TestCase
     }
 
     /**
+     * The shapes the details gate (phlix-myanimelist-017/-018) refuses, seen
+     * from the search side: every one of them used to be laundered by the
+     * page-row loop's `is_numeric` + bare cast into a DIFFERENT anime's id.
+     *
+     * @return array<string, array{array{node: array<string, mixed>}}>
+     */
+    public static function unusableSearchNodeIdProvider(): array
+    {
+        return [
+            'decimal string id'      => [['node' => ['id' => '1.5', 'title' => 'Steins Gate']]],
+            'exponent string id'     => [['node' => ['id' => '1e3', 'title' => 'Steins Gate']]],
+            'integral-valued float'  => [['node' => ['id' => 21.0, 'title' => 'Steins Gate']]],
+            'float id'               => [['node' => ['id' => 1.5, 'title' => 'Steins Gate']]],
+            'thirty digit run'       => [['node' => ['id' => str_repeat('9', 30), 'title' => 'Steins Gate']]],
+            'ten digit int over cap' => [['node' => ['id' => 1000000000, 'title' => 'Steins Gate']]],
+            'signed string id'       => [['node' => ['id' => '+21', 'title' => 'Steins Gate']]],
+            'space padded id'        => [['node' => ['id' => ' 12 ', 'title' => 'Steins Gate']]],
+            'zero id'                => [['node' => ['id' => 0, 'title' => 'Steins Gate']]],
+            'negative id'            => [['node' => ['id' => -5, 'title' => 'Steins Gate']]],
+        ];
+    }
+
+    /**
+     * phlix-myanimelist-001: the page-row loop now routes every search row
+     * through the same {@see MyanimelistMetadataProvider::canonicalMalId()}
+     * gate as the details response and the adapter's external id, so a
+     * hostile row can never win the exact-match short-circuit with a
+     * laundered id — '1e3' is skipped, not fetched as 1000, and the next
+     * usable candidate is what reaches the caller.
+     *
+     * @param array{node: array<string, mixed>} $entry
+     */
+    #[DataProvider('unusableSearchNodeIdProvider')]
+    public function test_score_search_results_skips_exact_row_with_unusable_id(array $entry): void
+    {
+        $response = [
+            'data' => [
+                $entry,
+                ['node' => ['id' => 55, 'title' => 'Steins Gate 0']],
+            ],
+        ];
+
+        $result = $this->invokePrivate($this->makeProvider(), 'scoreSearchResults', [$response, 'Steins Gate']);
+
+        $this->assertSame(55, $result);
+    }
+
+    /**
+     * Same gate on the floor path: the junk row out-scores the usable one
+     * (798 vs 797), so the laundered id used to be the winner rather than
+     * merely short-circuiting. It is skipped now, and the honest row wins.
+     */
+    public function test_score_search_results_skips_floor_row_with_unusable_id(): void
+    {
+        $response = [
+            'data' => [
+                ['node' => ['id' => '1.5', 'title' => 'Steins Gate 0']],
+                ['node' => ['id' => 55, 'title' => 'Steins Gate 00']],
+            ],
+        ];
+
+        $result = $this->invokePrivate($this->makeProvider(), 'scoreSearchResults', [$response, 'Steins Gate']);
+
+        $this->assertSame(55, $result);
+    }
+
+    /**
+     * Boundary pair for the loop: canonicalMalId admits a decimal string
+     * inside the width cap, so a host that hands search rows over with
+     * zero-padded ids still gets id 7 — the gate is a launder-refusal, not
+     * a digits-only refusal.
+     */
+    public function test_score_search_results_keeps_padded_digit_string_id(): void
+    {
+        $response = [
+            'data' => [
+                ['node' => ['id' => '007', 'title' => 'Steins Gate']],
+            ],
+        ];
+
+        $result = $this->invokePrivate($this->makeProvider(), 'scoreSearchResults', [$response, 'Steins Gate']);
+
+        $this->assertSame(7, $result);
+    }
+
+    /**
      * @return array<string, array{array<string, mixed>}>
      */
     public static function unusableAnimeIdProvider(): array

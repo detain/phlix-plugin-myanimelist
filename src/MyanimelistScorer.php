@@ -180,11 +180,17 @@ final class MyanimelistScorer
                 continue;
             }
 
-            $id = is_numeric($node['id']) ? (int) $node['id'] : 0;
-            if ($id <= 0) {
-                // No usable MAL id: non-numeric, zero or negative nodes can
-                // never be fetched for details — scoring them would let a
-                // junk row win and surface id 0 to the caller.
+            // The shared canonical gate (phlix-myanimelist-001): the old
+            // is_numeric + bare cast laundered '1.5' into 1, '1e3' into 1000
+            // and 21.0 into 21, and let a >9-digit run saturate to
+            // PHP_INT_MAX — each a row whose scored id names a DIFFERENT
+            // anime than the one MAL advertised, which the details fetch on
+            // the other side of the seam would then fetch.
+            $id = MyanimelistMetadataProvider::canonicalMalId($node['id']);
+            if ($id === null) {
+                // No usable MAL id: junk, zero, negative or over-width nodes
+                // can never be fetched for details — scoring them would let a
+                // bogus row win and surface a wrong id to the caller.
                 continue;
             }
 

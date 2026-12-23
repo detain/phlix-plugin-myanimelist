@@ -80,6 +80,17 @@ final class MyanimelistScorer
      */
     private const MIN_MATCH_SCORE = 580;
 
+    /**
+     * The only port a `paging.next` URL may name explicitly.
+     *
+     * The host pin alone is not an origin pin: `https://API_HOST:2083/` is a
+     * different origin, and a follow there inherits the X-MAL-CLIENT-ID
+     * header (phlix-myanimelist-019). 443 is the port the pinned `https`
+     * scheme already implies, so any other explicit port is refused; an
+     * absent or empty port spec keeps the scheme default and passes.
+     */
+    private const API_SECURE_PORT = 443;
+
 
     /**
      * Resolves the provider's current logger at call time; owned by the
@@ -112,14 +123,21 @@ final class MyanimelistScorer
      *
      * `paging.next` is remote-controlled bytes, and every follow inherits the
      * `X-MAL-CLIENT-ID` header — so it is accepted only as an absolute https
-     * URL on the pinned API host. This mirrors the transport's
+     * URL on the pinned API host AND at the port that host's scheme implies
+     * (an explicit port other than 443 is a different origin —
+     * phlix-myanimelist-019), and only when the whole string is printable
+     * ASCII (phlix-myanimelist-020: parse_url happily keeps raw CR/LF/tab
+     * bytes inside an otherwise on-host URL, and the returned value is
+     * forwarded verbatim into the request line — the same printable-ASCII law
+     * the client_id guard enforces, PG-179). This mirrors the transport's
      * `allow_redirects = false` posture and the scheme allowlist of
      * phlix-myanimelist-022: a hostile or misconfigured payload can never
      * turn a page turn into a client-id leak to another origin.
      *
      * @param array<string, mixed> $response Decoded search JSON from MAL.
      *
-     * @return string|null Absolute on-host next URL, or null to stop paging.
+     * @return string|null Absolute on-host on-port printable-ASCII next URL,
+     *                      or null to stop paging.
      */
     public function nextPageUrl(array $response): ?string
     {
@@ -138,9 +156,14 @@ final class MyanimelistScorer
             !is_array($parts)
             || ($parts['scheme'] ?? null) !== 'https'
             || ($parts['host'] ?? null) !== MyanimelistTransport::API_HOST
+            // An explicit port other than the one https implies is a
+            // different origin (phlix-myanimelist-019); isset() on a false
+            // parse_url() result is false, so this stays warning-free.
+            || (isset($parts['port']) && $parts['port'] !== self::API_SECURE_PORT)
+            || preg_match('/^[\x21-\x7E]+\z/', $next) !== 1
         ) {
             $this->log()?->debug(
-                'MAL paging.next refused (off-host or non-https): ' . MyanimelistTransport::scrubForLog($next)
+                'MAL paging.next refused (off-host, off-port, non-https or non-printable): ' . MyanimelistTransport::scrubForLog($next)
             );
 
             return null;

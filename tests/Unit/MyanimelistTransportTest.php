@@ -2444,14 +2444,24 @@ final class MyanimelistTransportTest extends TestCase
             'foreign host' => ['https://evil.example.com/v2/anime?q=Ghost&limit=100&offset=100'],
             'https downgrade' => ['http://api.myanimelist.net/v2/anime?q=Ghost&limit=100&offset=100'],
             'relative url' => ['/v2/anime?q=Ghost&limit=100&offset=100'],
+            // phlix-myanimelist-019: same host, attacker-chosen port is a
+            // different origin — the follow would carry X-MAL-CLIENT-ID there.
+            'explicit off-port' => ['https://api.myanimelist.net:2083/v2/anime?q=Ghost&limit=100&offset=100'],
+            // phlix-myanimelist-020: parse_url keeps the raw control bytes in
+            // the parts, and the OLD code forwarded the advertised string
+            // verbatim into the request line — CRLF first, then a tab.
+            'CRLF injection in path' => ["https://api.myanimelist.net/v2/anime\r\nX-Injected: 1?q=Ghost&limit=100&offset=100"],
+            'tab in query' => ["https://api.myanimelist.net/v2/anime?q=Ghost&limit=100&offset=100\tX"],
         ];
     }
 
     /**
      * paging.next is remote-controlled bytes and every follow carries the
-     * X-MAL-CLIENT-ID header: off-host, scheme-downgraded, or relative links
-     * must never be requested (mirrors the allow_redirects=0 and
-     * phlix-myanimelist-022 scheme postures).
+     * X-MAL-CLIENT-ID header: off-host, scheme-downgraded, relative,
+     * explicit-off-port, or control-character-bearing links must never be
+     * requested (mirrors the allow_redirects=0 and phlix-myanimelist-022
+     * scheme postures; port pin phlix-myanimelist-019, printable-ASCII gate
+     * phlix-myanimelist-020).
      */
     #[DataProvider('hostileNextUrls')]
     public function test_hostile_paging_next_is_never_followed(string $next): void
@@ -2471,6 +2481,56 @@ final class MyanimelistTransportTest extends TestCase
         $this->assertSame(1, $counters->requests, 'a refused next must not touch the wire');
         $this->assertStringNotContainsString('evil.example.com', implode('|', $counters->urls));
         $this->assertStringNotContainsString('http://', $counters->urls[0]);
+    }
+
+    /**
+     * Direct pin on the nextPageUrl seam (phlix-myanimelist-019/020): the
+     * port arm accepts only the port the pinned https scheme implies — a
+     * portless URL and an explicit :443 stay walkable, :2083 is a different
+     * origin and is refused — and the printable-ASCII gate refuses the raw
+     * CR/LF/tab bytes parse_url otherwise keeps inside an on-host URL, so
+     * whatever is returned verbatim can never carry them into a request line.
+     */
+    public function test_nextPageUrl_pins_the_port_and_gates_printable_ascii(): void
+    {
+        $scorer = new MyanimelistScorer(static fn (): ?\Psr\Log\LoggerInterface => null);
+
+        $portless = 'https://api.myanimelist.net/v2/anime?q=Ghost&limit=100&offset=100';
+        $this->assertSame(
+            $portless,
+            $scorer->nextPageUrl(['paging' => ['next' => $portless]]),
+            'a portless on-host https url stays accepted (scheme-implied default)'
+        );
+
+        $explicit443 = 'https://api.myanimelist.net:443/v2/anime?q=Ghost&limit=100&offset=100';
+        $this->assertSame(
+            $explicit443,
+            $scorer->nextPageUrl(['paging' => ['next' => $explicit443]]),
+            'the port https already implies is not a second origin'
+        );
+
+        $this->assertNull(
+            $scorer->nextPageUrl(['paging' => ['next' => 'https://api.myanimelist.net:2083/v2/anime?q=Ghost&limit=100&offset=100']]),
+            'an explicit port other than 443 is refused (phlix-myanimelist-019)'
+        );
+
+        $this->assertNull(
+            $scorer->nextPageUrl(['paging' => ['next' => "https://api.myanimelist.net/v2/anime\r\nX-Injected: 1?q=Ghost"]]),
+            'embedded CRLF is refused outright, not scrubbed (phlix-myanimelist-020)'
+        );
+
+        $this->assertNull(
+            $scorer->nextPageUrl(['paging' => ['next' => "https://api.myanimelist.net/v2/anime?q=Ghost\tX"]]),
+            'an embedded tab is refused (phlix-myanimelist-020)'
+        );
+
+        $returned = $scorer->nextPageUrl(['paging' => ['next' => $portless]]);
+        $this->assertIsString($returned);
+        $this->assertSame(
+            1,
+            preg_match('/^[\x21-\x7E]+\z/', $returned),
+            'every accepted url must match the printable-ASCII-only law'
+        );
     }
 
     /**

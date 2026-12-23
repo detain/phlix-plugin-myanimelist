@@ -19,7 +19,7 @@ jobs:
         # phlix-shared requires PHP ^8.3, so the matrix matches.
         php: ['8.3', '8.4']
     steps:
-      # MAL-04: pinned to the full SHA (estate-canonical; the v6 tag resolves here).
+      # MAL-04: pinned to the full SHA (estate-canonical; the v7.0.1 tag resolves here).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup PHP ${{ matrix.php }}
@@ -32,7 +32,44 @@ jobs:
       - name: Install dependencies
         run: composer install --prefer-dist --no-progress --no-interaction
 
+      # myanimelist-035 (S-mal-019): arm the host-contract tripwire in CI.
+      # HostInterfaceStubDriftTest compares tests/Stub/MetadataProviderInterface.php
+      # against the live host contract in phlix-server. It founds nothing on the
+      # estate's phpunit+phpstan+audit matrix, so the suite skipped on every CI
+      # run (no PHLIX_SERVER_REPO, no sibling checkout on runners) and stub-vs-host
+      # drift shipped green. These steps give the suite a real host file to parse:
+      # the raw interface is fetched from the server repo, and the cache only
+      # serves as a fallback when the fetch itself fails (transient network).
+      # Fail-closed on purpose: no fresh fetch AND no cached copy reddens the job
+      # rather than letting the tripwire go inert again.
+      - name: Cache host contract copy
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci/phlix-server/src/Media/Metadata
+          key: host-contract-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: host-contract-${{ runner.os }}-
+
+      - name: Fetch host MetadataProviderInterface
+        env:
+          HOST_INTERFACE_URL: https://raw.githubusercontent.com/detain/phlix-server/master/src/Media/Metadata/MetadataProviderInterface.php
+        run: |
+          set -eu
+          mkdir -p .ci/phlix-server/src/Media/Metadata
+          target=.ci/phlix-server/src/Media/Metadata/MetadataProviderInterface.php
+          if curl -fsSL --retry 3 --max-time 30 "$HOST_INTERFACE_URL" -o "$target.fetched"; then
+            mv "$target.fetched" "$target"
+          elif [ -s "$target" ]; then
+            rm -f "$target.fetched"
+            echo "::warning::host contract fetch failed - HostInterfaceStubDriftTest compares against the cached copy"
+          else
+            rm -f "$target.fetched"
+            echo "::error::host contract fetch failed and no cached copy exists - the drift tripwire cannot run"
+            exit 1
+          fi
+
       - name: Run PHPUnit
+        env:
+          PHLIX_SERVER_REPO: ${{ github.workspace }}/.ci/phlix-server
         run: vendor/bin/phpunit --colors=always
 
       - name: Upload coverage to Codacy

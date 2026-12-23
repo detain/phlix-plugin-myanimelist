@@ -47,7 +47,7 @@ its ledger is the review queue, not this checkout.
 | PG-174 | Strict JSON-object validation — a decoded top-level list is never cacheable (failure path). |
 | PG-175 | Two-seam registration model (era-bridging): the duck-typed legacy `MetadataManager` map and the interface-path `SourceRegistry` auto-registration are both live on purpose. |
 | PG-176 | Out-of-range episode durations saturate to unknown/null instead of throwing a `strict_types` TypeError. |
-| PG-177 | `httpGetJson()` is protected seam-by-design: the class's only protected method, a load-bearing test-override surface; the class is deliberately not final. |
+| PG-177 | Protected override seam-by-design on the provider: `MyanimelistMetadataProvider::httpGetJson()` is one of exactly two protected methods on the provider (with `scoreSearchResults()`), a load-bearing test-override surface; the provider is deliberately not final, while the decomposed collaborators (`MyanimelistTransport`, `MyanimelistScorer`) are final with public methods. |
 | PG-178 | Visible `*ForTest` seams (`setClockForTest` / `setTimerSleepForTest` / `setWaitTickForTest`) replacing silent-breakage `ReflectionProperty` injection. |
 | PG-179 | `client_id` header-injection guard — printable ASCII only, anchored with `\z` (not `$`) so a trailing-LF value cannot bypass the CRLF check. |
 | MAL-01 | Same-repo fork isolation of the Codacy coverage upload — fail-closed enable switch plus the same-repo predicate (cited in `tests/Unit/SecurityAuditCheckTest.php` and `.github/workflows/test.yml`). |

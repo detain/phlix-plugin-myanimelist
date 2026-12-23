@@ -15,11 +15,14 @@ use Psr\Log\LoggerInterface;
 
 /**
  * Scoring collaborator for the MyAnimeList search flow. Owns the
- * candidate-title scorer, the page scorer, the protected test-seam
- * scorer, and the page-walk next-url host pin. Decomposed out of
+ * candidate-title scorer, the page scorer, the single-response scorer
+ * (the seam the provider's protected shim delegates to), and the
+ * page-walk next-url host pin. Decomposed out of
  * MyanimelistMetadataProvider per phlix-myanimelist-049
  * (S-myanimelist-23); the provider keeps its public surface and the
- * reflection-pinned seams, delegating inward.
+ * reflection-pinned seams, delegating inward. Every method here is
+ * public on this final class — the override surface lives on the
+ * provider, not on this class.
  *
  * @internal Implementation detail of MyanimelistMetadataProvider; not part
  *           of the plugin's public surface.
@@ -300,8 +303,11 @@ final class MyanimelistScorer
      * @internal Test seam (PG-177 family): the single-response scorer stays
      *           reachable for the boundary-table pins below; production reads
      *           the same policy through {@see scoreSearchPage()} inside the
-     *           page walk. Protected, not private, because the live path no
-     *           longer calls it — this method's callers are the pins.
+     *           page walk. Public on this final class: the reflection-pinned
+     *           seam is the provider's protected shim
+     *           {@see MyanimelistMetadataProvider::scoreSearchResults()},
+     *           which delegates here. The live path no longer calls this
+     *           method directly — its callers are the pins.
      *
      * @param array<string, mixed> $response Decoded search JSON from MAL.
      * @param string              $query    Original search query (user intent).

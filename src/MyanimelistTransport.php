@@ -588,12 +588,14 @@ final class MyanimelistTransport
      * @return array<string, mixed>|null Decoded JSON object or null on
      *     transport/HTTP/JSON failure.
      *
-     * Protected by design (PG-177): this is the class's ONLY protected method
-     * and it is a load-bearing test-override seam — every hermetic network
-     * double (the provider suite's anonymous subclasses, the transport file's
-     * TransportDriver) replaces exactly this leg, which is also why the class
-     * is deliberately not final. New code must not widen the protected
-     * surface without treating the override set as its API contract.
+     * Public on a final class (PG-177, post-decomposition): this is no longer
+     * the override seam. When the HTTP leg was decomposed out of the provider
+     * (S-myanimelist-23) this class became deliberately final and the seam
+     * moved outward: every hermetic network double (the provider suite's
+     * anonymous subclasses) replaces the provider's protected shim
+     * {@see MyanimelistMetadataProvider::httpGetJson()}, which delegates to
+     * this method. New code must not widen the provider's override set
+     * without treating it as the provider's API contract.
      */
     public function httpGetJson(string $url): ?array
     {

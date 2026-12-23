@@ -27,6 +27,9 @@ use Workerman\Timer;
  * (S-myanimelist-23); the provider keeps its public surface and the
  * reflection-pinned seams, delegating inward.
  *
+ * Internal ticket IDs cited in this file's prose (PG-###, MAL-##, item-5c3)
+ * are indexed with one-line topics in `docs/tickets.md`.
+ *
  * @internal Implementation detail of MyanimelistMetadataProvider; not part
  *           of the plugin's public surface.
  */
@@ -204,8 +207,8 @@ final class MyanimelistTransport
 
     /**
      * TLS certificate-verification posture, resolved ONCE at the constructor
-     * boundary from the `use_ssl_verification` setting (coercion table on
-     * {@see __construct()}). Fail-safe: only a genuine boolean `false`
+     * boundary from the `use_ssl_verification` setting — the coercion table
+     * is this docblock. Fail-safe: only a genuine boolean `false`
      * disables verification; every other value — absent, null, true, or any
      * mistyped/ambiguous non-bool — resolves to `true`. Consumed by
      * {@see getHttpClient()} when it builds the pooled client's stream
@@ -271,7 +274,7 @@ final class MyanimelistTransport
      * and 401/403 keep their per-attempt warning for diagnosability — an
      * authentication repair must take effect immediately, not after a TTL
      * (phlix-myanimelist-003 family). Cleared with the positive cache on
-     * {@see onDisable()}.
+     * {@see dropState()}.
      *
      * Unlike {@see self::$cache}, reads here never re-insert: entries are
      * fixed-size stamps with an absolute expiry, so FIFO order is enough to
@@ -297,7 +300,7 @@ final class MyanimelistTransport
      * cooperative regime all code between yields is atomic, so the map needs
      * no locking; over-cap responses and failed flights leave no parked
      * answer, and the waiter then takes its own fresh flight (the documented
-     * per-URL contract). Dropped on {@see onDisable()} like every other
+     * per-URL contract). Dropped by {@see dropState()} like every other
      * per-enable transport state.
      *
      * @var array<string, true>
@@ -787,7 +790,8 @@ final class MyanimelistTransport
      * Hooked runtimes report non-zero hook flags. The class name is assembled
      * at runtime so the swoole-less CI phpstan (src-only, level 9) never
      * resolves an extension-conditional symbol — the same string-class idiom
-     * {@see registerWithMetadataManager()} uses for host lookups.
+     * {@see MyanimelistMetadataProvider::registerWithMetadataManager()} uses
+     * for host lookups.
      */
     public static function detectCoroutineHooks(): bool
     {
@@ -1236,7 +1240,8 @@ final class MyanimelistTransport
      *
      * This is the lazy "connect" step: the client is built on first use (the
      * first real API call), never at plugin-enable / worker-boot, keeping
-     * {@see onEnable()} free of any socket setup. The TLS verification
+     * {@see MyanimelistMetadataProvider::onEnable()} free of any socket
+     * setup. The TLS verification
      * posture was already parsed at the constructor boundary into
      * {@see $verifyTls}; this is the single point that hands it to the
      * vendored pool (via the client-constructor `context`, the only TLS input
@@ -1443,8 +1448,4 @@ final class MyanimelistTransport
             $this->retryAfterUntil = 0.0;
         }
     }
-
-    // -------------------------------------------------------------------------
-    // Private: Title Lookup
-    // -------------------------------------------------------------------------
 }

@@ -24,6 +24,9 @@ use Psr\Log\LoggerInterface;
  * public on this final class — the override surface lives on the
  * provider, not on this class.
  *
+ * Internal ticket IDs cited in this file's prose (PG-###, MAL-##, item-5c3)
+ * are indexed with one-line topics in `docs/tickets.md`.
+ *
  * @internal Implementation detail of MyanimelistMetadataProvider; not part
  *           of the plugin's public surface.
  */
@@ -54,7 +57,7 @@ final class MyanimelistScorer
 
     /**
      * Score reported for an exact (case-insensitive) title match through
-     * the candidates seam ({@see findCandidatesByTitle()}).
+     * the candidates seam ({@see MyanimelistMetadataProvider::findCandidatesByTitle()}).
      *
      * The scorer itself signals exactness with the -1 sentinel (it predates
      * the seam and must keep its `?int` contract); the seam surfaces real
@@ -296,7 +299,7 @@ final class MyanimelistScorer
      * used to win; the floor gates both doors and every band:
      *
      * | trimmed query < 2 bytes  | refused at the live door        |
-     * |                          | ({@see findIdByTitle()}) — the  |
+     * |                          | (findIdByTitle()) — the         |
      * |                          | mirrored extractAnimeName()     |
      * |                          | guard; 'g' would otherwise      |
      * |                          | score 783 vs "Ghost in the      |
@@ -312,7 +315,9 @@ final class MyanimelistScorer
      * |                          | now returns null.               |
      * | best score < 580         | null — no confident match.      |
      *
-     * {@see MIN_QUERY_LENGTH_BYTES} and {@see MIN_MATCH_SCORE} are the two
+     * The live door is {@see MyanimelistMetadataProvider::findIdByTitle()};
+     * its MIN_QUERY_LENGTH_BYTES floor and this scorer's private
+     * MIN_MATCH_SCORE are the two
      * halves of this floor; 2-char legitimate titles and synonyms (e.g. the
      * "CB" reverse-prefix at 790) sit far above both lines.
      *
@@ -422,7 +427,8 @@ final class MyanimelistScorer
     }
 
     // -------------------------------------------------------------------------
-    // Private: Anime Details Fetch & Parse
+    // Search page walk (public on this final class; the override seam
+    // lives on the provider)
     // -------------------------------------------------------------------------
 
     /**
@@ -437,7 +443,8 @@ final class MyanimelistScorer
      * floor-clearing row into one score-ranked list, best first; an exact
      * match short-circuits further paging because no band can outrank it.
      *
-     * Page turns are still ordinary {@see httpGetJson()} calls, so each
+     * Page turns are still ordinary {@see MyanimelistMetadataProvider::httpGetJson()}
+     * calls, so each
      * consumes exactly one slot of the 1/s limiter and each honors the
      * transport's failure semantics: a null page (error or no body) ends the
      * walk with whatever earlier pages produced.

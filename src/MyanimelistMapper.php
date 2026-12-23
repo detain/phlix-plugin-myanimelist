@@ -18,6 +18,9 @@ namespace Phlix\Myanimelist;
  * phlix-myanimelist-049 (S-myanimelist-23); the provider keeps its
  * public surface and the reflection-pinned seams, delegating inward.
  *
+ * Internal ticket IDs cited in this file's prose (PG-###, MAL-##, item-5c3)
+ * are indexed with one-line topics in `docs/tickets.md`.
+ *
  * @internal Implementation detail of MyanimelistMetadataProvider; not part
  *           of the plugin's public surface.
  */
@@ -270,7 +273,8 @@ final class MyanimelistMapper
     }
 
     // -------------------------------------------------------------------------
-    // Private: Filename Parsing
+    // Filename parsing (public on this final class; the override seam
+    // lives on the provider)
     // -------------------------------------------------------------------------
 
     /**
@@ -280,7 +284,8 @@ final class MyanimelistMapper
      * resolution suffixes, etc.
      *
      * @deprecated since v0.3.0 — exercised only by the legacy
-     *     {@see lookup()} path the host no longer calls (PG-057); removal is
+     *     {@see MyanimelistMetadataProvider::lookup()} path the host no
+     *     longer calls (PG-057); removal is
      *     planned for v0.4.0 together with it.
      *
      * @param string $filePath Absolute path to media file.
@@ -364,13 +369,14 @@ final class MyanimelistMapper
     }
 
     // -------------------------------------------------------------------------
-    // Private: Response Mapping
+    // Response mapping (public on this final class; the override seam
+    // lives on the provider)
     // -------------------------------------------------------------------------
 
     /**
      * Map a parsed MAL anime array to the detail-payload return contract.
      *
-     * Shared {@see \Phlix\Plugin\MetadataSourceInterface} getDetails() law:
+     * Shared {@see \Phlix\Shared\Metadata\MetadataSourceInterface} getDetails() law:
      * the returned map carries ONLY resolved keys — "never a partially
      * `null`-filled map (absent keys signal 'this source has no value')".
      * Present-null/false-empty entries would make host `array_key_exists`

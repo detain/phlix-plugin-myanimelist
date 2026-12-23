@@ -9,15 +9,15 @@
  *
  * ## Structure
  *
- * The HTTP machinery (transport chain, caches, rate limit, coroutine
- * regime), the search scoring rules, and the upstream response mapping
- * each live in their own collaborators (MyanimelistTransport,
- * MyanimelistScorer, MyanimelistMapper) decomposed out of this class per
- * phlix-myanimelist-049 (S-myanimelist-23). This class keeps its public
- * surface — the lifecycle and metadata-source interfaces, the door guards,
- * the httpGetJson() override seam, and every reflection-pinned internal —
- * and delegates inward. The reflection-pinned seams keep their exact names
- * here; their implementations live on the collaborators.
+ * Request mechanics live in dedicated collaborators decomposed out of this
+ * class per phlix-myanimelist-049 (S-myanimelist-23): MyanimelistTransport
+ * (the HTTP machinery — transport chain, caches, rate limit, retries, and
+ * coroutine regime), MyanimelistScorer (candidate ranking and the paged
+ * search), and MyanimelistMapper (upstream response parsing and mapping).
+ * This class keeps its public surface — the lifecycle and metadata-source
+ * interfaces, the door guards, the httpGetJson() override seam, and every
+ * reflection-pinned internal — as delegating contracts: the seams keep
+ * their exact names here, their implementations live on the collaborators.
  */
 
 declare(strict_types=1);
@@ -64,15 +64,6 @@ use Workerman\Timer;
  *   and fanart (additional `pictures`) image extraction
  * - Maps MAL responses to the legacy lookup() return contract (the live host
  *   path is the adapter triad; see {@see mapToMetadataReturn()})
- *
- * ## Structure
- *
- * Request mechanics live in dedicated collaborators (phlix-myanimelist-049,
- * S-myanimelist-23): MyanimelistTransport (HTTP, caches, rate limit, retries,
- * coroutine regime), MyanimelistScorer (candidate ranking and the paged
- * search), and MyanimelistMapper (response parsing and mapping). This class
- * keeps the public surface, the door guards, and the reflection-pinned seams
- * as delegating contracts.
  *
  * ## Registration model (era-bridging — PG-175)
  *
@@ -196,8 +187,9 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?LoggerInterface $logger = null;
 
     /**
-     * Parses and validates the plugin settings at the boundary (the coercion
-     * table and the fail-loud Client-ID rules are documented inline below),
+     * Parses and validates the plugin settings at the boundary (the fail-loud
+     * Client-ID rules are documented inline below; the `use_ssl_verification`
+     * coercion table lives on {@see MyanimelistTransport::$verifyTls}),
      * then wires the collaborators: MyanimelistTransport owns every request,
      * cache, rate-limit, retry, and coroutine-regime concern; the logger and
      * time-control seams on this class delegate inward to it.
@@ -233,7 +225,8 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             );
         }
 
-        // TLS posture boundary parse (coercion table in the docblock above):
+        // TLS posture boundary parse (coercion table on the
+        // MyanimelistTransport::$verifyTls docblock):
         // strict identity against bool false, so only a genuine boolean
         // disable turns verification off — fail-safe for every other value.
 
@@ -573,9 +566,16 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         return [];
     }
     /**
-     * Deprecated file-name lookup kept for the legacy adapter flow: extracts
-     * a candidate title, finds the id, fetches details, maps to the
-     * historical array shape.
+     * Deprecated file-name lookup kept for legacy EXTERNAL callers only:
+     * extracts a candidate title, finds the id, fetches details, maps to the
+     * historical array shape. The host does not call it and the adapter's
+     * live path is the triad (search/getDetails/getImages) — no interface
+     * declares `lookup`, so its only callers are legacy external
+     * integrations (PG-057).
+     *
+     * @deprecated since v0.3.0 — removal planned for v0.4.0 together with
+     *     the filename corpus it alone exercises (PG-057).
+     *
      * @param string $filePath Absolute filesystem path of the media item.
      * @return array<array-key, mixed> Historical metadata shape; unresolved
      *     fields absent (mapToMetadataReturn contract).
@@ -616,7 +616,8 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
 
     // -------------------------------------------------------------------------
-    // Private: HTTP
+    // HTTP override seam and reflection-pinned delegating seams: the
+    // implementations live on the collaborators (S-myanimelist-23)
     // -------------------------------------------------------------------------
 
     /**
@@ -837,8 +838,9 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * Thin wrapper over {@see searchRankedCandidates()}: the single-winner
      * answer is the head of the ranked list. Scoring (all available titles:
      * main + English + Japanese + synonyms, exact > prefix > contains) and
-     * the {@see MIN_MATCH_SCORE} boundary table live on
-     * {@see scoreSearchResults()}, which the page walk delegates to.
+     * the boundary table for the scorer's private `MIN_MATCH_SCORE` floor
+     * live on {@see MyanimelistScorer::scoreSearchResults()}, which the page
+     * walk delegates to.
      *
      * @param string $title Anime title to search for (already door-guarded).
      *

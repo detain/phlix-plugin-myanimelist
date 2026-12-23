@@ -20,10 +20,15 @@ use Phlix\Media\Metadata\MetadataProviderInterface;
  * the host {@see \Phlix\Media\Metadata\MetadataManager} can actually consume
  * MAL metadata.
  *
+ * Internal ticket IDs cited in this file's prose (PG-###, MAL-##, item-5c3)
+ * are indexed with one-line topics in `docs/tickets.md`.
+ *
  * ## Why an adapter (and not implement the interface on the provider directly)?
  *
- * The provider ({@see MyanimelistMetadataProvider}) owns the MAL HTTP session
- * (rate limiting, caching) and a `lookup(string $filePath)` shaped for
+ * The provider ({@see MyanimelistMetadataProvider}) fronts the MAL HTTP
+ * session — the rate limiting, caching, and retry machinery behind it live
+ * on its MyanimelistTransport collaborator (phlix-myanimelist-049
+ * decomposition) — and carries a `lookup(string $filePath)` shaped for
  * filename-based matching. The host registry instead drives providers via a
  * `search()/getDetails()/getImages()` triad keyed by an *external id*. This
  * thin adapter bridges the two without entangling the HTTP logic with the host
@@ -96,11 +101,15 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
      * COST, honestly: this is a TWO-HOP path — the ID search and the details
      * enrichment are two sequential rate-limited requests (finding -050), so
      * one title lookup costs up to 2 limiter slots and ~2 s of limiter
-     * pacing per worker: the effective ceiling for search is 2×1/s, not 1/s.
-     * Duplicate concurrent lookups of the same URL coalesce through the
-     * provider's single-flight map (phlix-myanimelist-005), but the two
-     * DISTINCT hops of one search never merge — that is MAL's API shape.
-     * The search hop may itself turn up to the provider's page budget
+     * pacing per worker. Duplicate
+     * concurrent lookups of the same URL coalesce through the transport's
+     * single-flight map (phlix-myanimelist-005), but the two DISTINCT hops
+     * of one search are deliberately split — each search costs 2 limiter
+     * slots (~0.5 searches/s per worker) — a choice this plugin makes to
+     * keep page payloads small, not MAL's API shape: the search endpoint
+     * honors the same `fields=` vocabulary as details, so a single search
+     * page could carry the detail fields and halve the limiter cost.
+     * The search hop may itself turn up to the scorer's page budget
      * (phlix-myanimelist-012): `paging.next` walks issue one slot-priced
      * request per page, so the honest worst case is page-turns + 1 details
      * slots; exact and single-page answers keep the plain 2-slot cost.
@@ -111,8 +120,8 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
      *                                       contract parity; `candidates`
      *                                       (true or int > 1) opts into the
      *                                       ranked multi-candidate seam (see
-     *                                       {@see findCandidatesByTitle()} on
-     *                                       the provider, phlix-myanimelist-012).
+     *                                       {@see MyanimelistMetadataProvider::findCandidatesByTitle()},
+     *                                       phlix-myanimelist-012).
      *
      * @return array<int, array{id: string, title?: string, score?: int, overview?: string, poster_path?: string}>
      *         Zero or one search result by default; ranked best-first with a

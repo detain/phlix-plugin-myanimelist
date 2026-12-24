@@ -469,8 +469,43 @@ final class MyanimelistTransport
         $this->coroutineRefusalLogged = false;
     }
     /**
-     * Drops all per-connection state; the provider's onDisable() calls
-     * this (S-myanimelist-23).
+     * Drops the plugin's own per-connection state; the provider's
+     * onDisable() calls this (S-myanimelist-23).
+     *
+     * ## What this cannot release (myanimelist-005)
+     *
+     * The ID is the current review generation's `myanimelist-005`, landed as
+     * step S-mal-006 — not the older `phlix-myanimelist-005` single-flight
+     * row indexed in `docs/tickets.md`; the bare ordinals collide across
+     * generations, which is why the row below spells the family out.
+     *
+     * The clears below are the full extent of what this instance is able to
+     * let go. Nulling `$httpClient` drops OUR reference to the vendored
+     * `Workerman\Http\Client` and the `ConnectionPool` it owns; it does not
+     * stop that pool's 1-second sweep timer, and `workerman/http-client`
+     * ships no close API to ask it to. The timer is registered as a
+     * persistent repeat bound to the pool instance —
+     * `Timer::add(1, [$this, 'closeTimeoutConnection'])`
+     * (`vendor/workerman/http-client/src/ConnectionPool.php:266`) — so the
+     * event loop holds a callable that holds the pool: the pool outlives
+     * this method by construction, and so do the pooled TLS sockets it still
+     * lists.
+     *
+     * The only release path is the vendor's own, on the vendor's clock: a
+     * sweep tick that BEGINS with both its idle and in-use maps empty
+     * deletes its timer (`ConnectionPool.php:144-147`). Connections empty
+     * those maps only through the sweep's age tests — idle past
+     * `keepalive_timeout` (vendor default 15 s; this plugin does not set it)
+     * or in-flight past `connect_timeout` / `timeout`
+     * ({@see self::HTTP_CONNECT_TIMEOUT_SEC}, {@see self::HTTP_TIMEOUT_SEC}).
+     *
+     * So a disable is a reference drop, not a release. A re-enable inside
+     * that drain window runs two pools and two 1 Hz sweeps at once, and a
+     * pool whose sockets the age tests never retire keeps its sweep ticking
+     * for the life of the resident worker — one more per cycle. That is
+     * accepted posture, recorded with its mechanism in `docs/tickets.md`;
+     * the generation seal below is what makes the overlap harmless to
+     * correctness (S-mal-005), not what makes it free.
      */
     public function dropState(): void
     {
@@ -492,9 +527,12 @@ final class MyanimelistTransport
         // the per-enable transport state; a parked leader's unset in its
         // finally is then a harmless no-op.
         $this->inFlight = [];
-        // phlix-myanimelist-027: drop the pooled client so a re-enabled
-        // same instance builds a fresh transport rather than reusing one
-        // opened under the previous enable.
+        // phlix-myanimelist-027: drop OUR reference to the pooled client so a
+        // re-enabled same instance builds a fresh transport rather than
+        // reusing one opened under the previous enable. This is a reference
+        // drop, not a release: the pool's 1 s sweep timer and any socket it
+        // still lists survive this line (myanimelist-005 — see the method
+        // docblock for the drain mechanics).
         $this->httpClient = null;
     }
 

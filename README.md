@@ -21,7 +21,7 @@ Every request carries an `X-MAL-CLIENT-ID` header with your MyAnimeList Client I
 - **Full metadata** — primary/English/Japanese titles, synonyms, genres, year, type, rating
 - **Episode info** — episode count and average episode runtime
 - **Synopsis** — long-form description text
-- **No SDK** — plain HTTP/JSON against the MAL REST API via the vendored
+- **No SDK** — plain HTTP/JSON against the MAL REST API via the composer-installed
   [`workerman/http-client`](https://github.com/workerman-php/http-client) async client
   (`Workerman\Http\Client` over pooled HTTPS), not PHP stream wrappers.
 
@@ -297,10 +297,10 @@ This plugin is based on [`phlix-plugin-example`](https://github.com/detain/phlix
 3. Edit `composer.json` — rename the package, update PSR-4 autoload prefix.
 4. Replace all five `src/` files — each one speaks MyAnimeList today:
    - `src/MyanimelistMetadataProvider.php` — the provider core; replace with your own implementation.
-   - `src/MyanimelistMetadataProviderAdapter.php` — its `use` statements and type-hints pin the provider FQCN, so it must be replaced or renamed along with the provider it wraps.
+   - `src/MyanimelistMetadataProviderAdapter.php` — same-namespace type-hints and static calls pin the provider FQCN (its only `use` is the host interface), so it must be replaced or renamed along with the provider it wraps.
    - `src/MyanimelistTransport.php` — the pooled async HTTP layer: the MAL-specific constants `API_HOST`, the `X-MAL-CLIENT-ID` header name and `USER_AGENT` must be retargeted to your upstream API.
-   - `src/MyanimelistScorer.php` — search-candidate scoring: the `limit=100` window cap, the `paging.next` page-walk budget and the next-URL host/port pin (which keeps the credential header from riding to another origin) are MAL protocol facts — retarget or remove them.
-   - `src/MyanimelistMapper.php` — response mapping: the `fields=` detail-field list and the `node`/`data` response shapes are MAL's — retarget every field path to your API's shapes.
+   - `src/MyanimelistScorer.php` — search-candidate scoring: the `limit=100` window cap, the `paging.next` page-walk budget, the `node`/`data` search-row unwrap (`{ "data": [ { "node": ... } ] }`) and the next-URL host/port pin (which keeps the credential header from riding to another origin) are MAL protocol facts — retarget or remove them.
+   - `src/MyanimelistMapper.php` — response mapping: the `fields=` detail-field list is MAL's and the detail response it parses is flat at the top level (the `node`/`data` search wrapper lives in the Scorer) — retarget every field path to your API's shapes.
 
    A forker who replaces only the provider and the adapter ships a plugin that still talks to MAL's servers.
 5. Run tests: `composer install && vendor/bin/phpunit`.

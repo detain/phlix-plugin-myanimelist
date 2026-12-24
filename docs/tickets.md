@@ -43,7 +43,7 @@ its ledger is the review queue, not this checkout.
 | PG-060 | Strict RFC 7231 `Retry-After` HTTP-date parsing — the `createFromFormat` weekday-shift contradiction is rejected via a canonical round-trip comparison. |
 | PG-171 | Lifecycle latch: the server-side `MetadataManager` has no provider-removal API, so `onDisable()` closes an inert latch over the orphaned adapter instead of un-registering it. |
 | PG-172 | Symmetric title-matching bands — query-inside-title and title-inside-query score alike; the word-form `Episode NN` strip is constructed there. |
-| PG-173 | Honest scope of `MAX_RESPONSE_BYTES`: the cap bounds decode cost and cache residency, not the vendored client's network-level buffering; the `use_ssl_verification=false` escape hatch is tabled here as reviewed-accepted. |
+| PG-173 | Honest scope of `MAX_RESPONSE_BYTES`: the cap bounds decode cost and cache residency, not the vendored client's network-level buffering; the `use_ssl_verification=false` escape hatch is tabled here as reviewed-accepted — with its accepted use stated honestly (a broken system CA store, NOT a self-hosted proxy: no proxy is wired on this path, per the phlix-myanimelist-014 retraction) and the `ca_bundle` middle rung (phlix-myanimelist-013) as the proper repair, which pins a PEM trust anchor with verification kept ON. |
 | PG-174 | Strict JSON-object validation — a decoded top-level list is never cacheable (failure path). |
 | PG-175 | Two-seam registration model (era-bridging): the duck-typed legacy `MetadataManager` map and the interface-path `SourceRegistry` auto-registration are both live on purpose. |
 | PG-176 | Out-of-range episode durations saturate to unknown/null instead of throwing a `strict_types` TypeError. |
@@ -106,6 +106,8 @@ ledgers are not cross-referenced here.
 | phlix-myanimelist-011 | Best-match floor in the scorer: only a confident title match survives (score, length and door halves). |
 | phlix-myanimelist-012 | Search window + paging: request MAL's 100-entry window, walk same-host `paging.next` within the page budget, and expose the ranked `candidates` option while default callers keep the zero-or-one shape. |
 | phlix-myanimelist-013 | Docs-only: the consulted-vs-answered rule prose in the `sourceName()`/`supportedMediaTypes()` docblocks (what S-myanimelist-22 restored). |
+| phlix-myanimelist-013 | Current-generation TLS middle rung (landed as S-mal-011): the optional `ca_bundle` setting injects `cafile` and keeps `verify_peer`/`verify_peer_name` ON — a pinned trust anchor overrides the raw verify-off toggle, so a private-CA deployment never trades peer authentication away. **Not** the older -013 docs-only row above — the bare ordinal collides across generations, which is why this row spells out the generation. |
+| phlix-myanimelist-014 | Current-generation warning truth (landed as S-mal-011): the verify-off warning no longer advises the nonexistent self-hosted-proxy deployment (nothing on this path wires a proxy) — it states the real accepted use, a broken system CA store, until/unless `ca_bundle` repairs it. |
 | phlix-myanimelist-017 | Id width cap: a 30-digit run is refused, not cast to `PHP_INT_MAX` and fetched anyway. |
 | phlix-myanimelist-018 | Id laundering gate: `is_numeric` admitted INF/saturating/negative junk onto the canonical-id path; the digit check is anchored instead. |
 | phlix-myanimelist-019 | Registration last mile: a throw from `$container->get()`/`registerProvider()` is logged as a scrubbed warning and swallowed — plugin boot stays alive in every resident worker. |

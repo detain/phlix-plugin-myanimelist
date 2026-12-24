@@ -22,7 +22,15 @@
             "default": true,
             "tier": "advanced",
             "label": "Verify TLS certificates",
-            "description": "Verify TLS certificates when calling the MyAnimeList API. Optional; default on. Disable only behind a self-hosted proxy with a self-signed certificate."
+            "description": "Verify TLS certificates when calling the MyAnimeList API. Optional; default on. Disable only as a last resort where the system CA store is broken and verification cannot pass for environment reasons; no proxy path exists, so disabling does not route through one. Prefer ca_bundle, which keeps verification on with a pinned trust anchor."
+        },
+        "ca_bundle": {
+            "type": "string",
+            "required": false,
+            "default": "",
+            "tier": "advanced",
+            "label": "CA trust bundle (PEM path)",
+            "description": "Optional path to a PEM CA bundle pinning the issuer of the MyAnimeList API certificate (e.g. behind a private-CA TLS terminator). When set, verification stays ON against this bundle and overrides use_ssl_verification=false. Blank uses the system CA store; a non-string or unreadable path is refused when settings are applied."
         }
     },
     "signature": null

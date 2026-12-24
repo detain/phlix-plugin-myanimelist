@@ -302,6 +302,141 @@ final class MyanimelistMetadataProviderTest extends TestCase
     }
 
     // -------------------------------------------------------------------------
+    // S-mal-011 (phlix-myanimelist-013): ca_bundle trust-anchor boundary —
+    // absent/blank = system store, non-string refused, unreadable path
+    // refused, an accepted path reaches the transport resolved exactly ONCE
+    // -------------------------------------------------------------------------
+
+    /**
+     * A valid readable path is trimmed and reaches the transport's typed
+     * caBundle property at the settings boundary (same resolve-once shape
+     * as MAL-06's verifyTls): nothing re-reads the raw settings afterwards.
+     */
+    public function test_ca_bundle_path_is_resolved_once_at_the_boundary(): void
+    {
+        $pem = tempnam(sys_get_temp_dir(), 'malca');
+        $this->assertIsString($pem);
+        file_put_contents($pem, "-----BEGIN CERTIFICATE-----\nthrowaway\n");
+
+        try {
+            $provider = new MyanimelistMetadataProvider(
+                ['client_id' => 'test-id', 'ca_bundle' => '  ' . $pem . '  ']
+            );
+
+            $prop = new \ReflectionProperty(MyanimelistTransport::class, 'caBundle');
+            $prop->setAccessible(true);
+            $this->assertSame($pem, $prop->getValue($this->transportOf($provider)), 'surrounding whitespace is trimmed, the path kept verbatim');
+        } finally {
+            unlink($pem);
+        }
+    }
+
+    /**
+     * @return array<string, array{mixed}>
+     */
+    public static function blankCaBundleProvider(): array
+    {
+        return [
+            'null'          => [null],
+            'empty string'  => [''],
+            'whitespace'    => ['   '],
+        ];
+    }
+
+    /**
+     * @param mixed $value
+     */
+    #[DataProvider('blankCaBundleProvider')]
+    public function test_blank_ca_bundle_resolves_to_the_system_store(mixed $value): void
+    {
+        $provider = new MyanimelistMetadataProvider(['client_id' => 'test-id', 'ca_bundle' => $value]);
+
+        $prop = new \ReflectionProperty(MyanimelistTransport::class, 'caBundle');
+        $prop->setAccessible(true);
+        $this->assertNull($prop->getValue($this->transportOf($provider)), 'a blank delivery must mean the system CA store, unchanged posture');
+    }
+
+    /**
+     * @return array<string, array{mixed}>
+     */
+    public static function nonStringCaBundleProvider(): array
+    {
+        return [
+            'list'  => [[['/etc/ssl/ca.pem']]],
+            'map'   => [[['path' => '/etc/ssl/ca.pem']]],
+            'int'   => [[42]],
+            'float' => [[1.5]],
+            'bool'  => [[true]],
+        ];
+    }
+
+    /**
+     * Same law as the client_id type rule (phlix-myanimelist-010): a
+     * non-string delivery is refused at the boundary, never coerced — a
+     * stringified array would land in the stream context as junk the
+     * handshake cannot load, and a silently broken trust anchor is the
+     * advertised-vs-real bug class this repo already convicted once
+     * (the inert verify_ssl option).
+     *
+     * @param mixed $value
+     */
+    #[DataProvider('nonStringCaBundleProvider')]
+    public function test_non_string_ca_bundle_throws_at_the_boundary(mixed $value): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('ca_bundle');
+
+        new MyanimelistMetadataProvider(['client_id' => 'test-id', 'ca_bundle' => $value]);
+    }
+
+    /**
+     * A path that is not a readable file throws at the boundary instead of
+     * failing every handshake later: a typo'd bundle must never silently
+     * degrade to the system store (that would leave the operator believing
+     * their private CA is pinned when it is not).
+     */
+    public function test_unreadable_ca_bundle_throws_at_the_boundary(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('not a readable file');
+
+        new MyanimelistMetadataProvider([
+            'client_id' => 'test-id',
+            'ca_bundle' => sys_get_temp_dir() . '/mal-no-such-bundle-' . bin2hex(random_bytes(4)) . '.pem',
+        ]);
+    }
+
+    /**
+     * A directory is not a file: the same refusal, so `ca_bundle: /etc/ssl`
+     * cannot pass the boundary and break every dial.
+     */
+    public function test_ca_bundle_pointing_at_a_directory_is_refused(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('not a readable file');
+
+        new MyanimelistMetadataProvider(['client_id' => 'test-id', 'ca_bundle' => sys_get_temp_dir()]);
+    }
+
+    /**
+     * The throw is boundary-side only: a refused delivery wires no transport,
+     * so no client can ever be built with a broken trust anchor.
+     */
+    public function test_refused_ca_bundle_leaves_no_transport_behind(): void
+    {
+        $provider = new MyanimelistMetadataProvider();
+
+        try {
+            $provider->configure(['client_id' => 'test-id', 'ca_bundle' => '/nonexistent/bundle.pem']);
+            $this->fail('unreadable ca_bundle must throw');
+        } catch (\InvalidArgumentException $e) {
+            $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'transport');
+            $prop->setAccessible(true);
+            $this->assertNull($prop->getValue($provider), 'a refused settings delivery must not wire a transport');
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // S-mal-008 (phlix-myanimelist-036): the query door counts characters
     // -------------------------------------------------------------------------
 

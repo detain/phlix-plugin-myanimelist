@@ -732,8 +732,10 @@ final class MyanimelistTransportTest extends TestCase
 
     /**
      * C32 REAL-side regression pin: with use_ssl_verification=false the
-     * INSECURE context reaches the dialed pooled connection (documented
-     * self-hosted-proxy escape hatch) and the plugin logs a warning — the
+     * INSECURE context reaches the dialed pooled connection (the documented
+     * broken-system-CA-store escape hatch — phlix-myanimelist-014 retracted
+     * the old "self-hosted proxy" justification: no proxy is wired on this
+     * path) and the plugin logs a warning — the
      * silent-inert-toggle class of bug can never return.
      */
     public function test_disabled_tls_setting_reaches_dialed_connection_as_insecure_context_and_warns(): void
@@ -921,6 +923,261 @@ final class MyanimelistTransportTest extends TestCase
         $this->assertTrue($ssl['ssl']['verify_peer_name'] ?? null);
         $this->assertFalse($ssl['ssl']['allow_self_signed'] ?? null);
         $this->assertSame([], $warnings, 'a fail-safe (verified) posture must not log the insecure warning');
+    }
+
+    /**
+     * phlix-myanimelist-013 REAL-side pin: with ca_bundle set, the dialed
+     * pooled connection carries the STRICT ssl section plus `cafile` — the
+     * trust anchor reaches the socket bytes, and verification stays on.
+     */
+    public function test_ca_bundle_reaches_dialed_connection_as_strict_context_with_cafile(): void
+    {
+        $bundle = (string) tempnam(sys_get_temp_dir(), 'malbundle');
+        file_put_contents($bundle, "-----BEGIN CERTIFICATE-----\nthrowaway\n");
+
+        try {
+            $ssl = $this->dialedSslContext([
+                'client_id' => 'test-id',
+                'ca_bundle' => $bundle,
+            ]);
+
+            $this->assertSame([
+                'ssl' => [
+                    'verify_peer' => true,
+                    'verify_peer_name' => true,
+                    'allow_self_signed' => false,
+                    'SNI_enabled' => true,
+                    'peer_name' => 'api.myanimelist.net',
+                    'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT
+                        | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
+                    'cafile' => $bundle,
+                ],
+            ], $ssl, 'ca_bundle must pin cafile on the strict arm');
+        } finally {
+            unlink($bundle);
+        }
+    }
+
+    /**
+     * phlix-myanimelist-013 precedence law: a ca_bundle is an authentication
+     * posture, never a relaxation — the raw verify-off toggle cannot cancel
+     * it. The dial carries the strict arm with cafile and the insecure
+     * warning must NOT fire: an operator who set both (e.g. toggled off
+     * before acquiring their private CA, then pinned the bundle) gets
+     * verification, not the escape hatch.
+     */
+    public function test_ca_bundle_overrides_verify_off_toggle_and_silences_the_insecure_warning(): void
+    {
+        $bundle = (string) tempnam(sys_get_temp_dir(), 'malbundle');
+        file_put_contents($bundle, "-----BEGIN CERTIFICATE-----\nthrowaway\n");
+
+        try {
+            $warnings = [];
+            $logger = $this->createStub(\Psr\Log\LoggerInterface::class);
+            $logger->method('warning')->willReturnCallback(
+                static function (string|\Stringable $message) use (&$warnings): void {
+                    $warnings[] = (string) $message;
+                }
+            );
+
+            $ssl = $this->dialedSslContext(
+                [
+                    'client_id' => 'test-id',
+                    'use_ssl_verification' => false,
+                    'ca_bundle' => $bundle,
+                ],
+                $logger
+            );
+
+            $this->assertTrue($ssl['ssl']['verify_peer'], 'a pinned trust anchor forces verification on');
+            $this->assertTrue($ssl['ssl']['verify_peer_name']);
+            $this->assertFalse($ssl['ssl']['allow_self_signed']);
+            $this->assertSame($bundle, $ssl['ssl']['cafile'] ?? null);
+            $this->assertSame([], $warnings, 'the effective posture is strict, so the verify-off warning must not fire');
+        } finally {
+            unlink($bundle);
+        }
+    }
+
+    /**
+     * phlix-myanimelist-014: the verify-off warning must state the real
+     * accepted use (a broken system CA store) and must no longer advise the
+     * nonexistent proxy deployment — an operator following the old text
+     * literally got a DIRECT connection with authentication dropped, strictly
+     * worse than the failure they were routing around.
+     */
+    public function test_verify_off_warning_retracts_the_proxy_claim_and_names_the_real_use(): void
+    {
+        $warnings = [];
+        $logger = $this->createStub(\Psr\Log\LoggerInterface::class);
+        $logger->method('warning')->willReturnCallback(
+            static function (string|\Stringable $message) use (&$warnings): void {
+                $warnings[] = (string) $message;
+            }
+        );
+
+        $this->dialedSslContext(
+            ['client_id' => 'test-id', 'use_ssl_verification' => false],
+            $logger
+        );
+
+        $this->assertCount(1, $warnings);
+        // The retraction must remove the ADVISORY proxy sentence — the old
+        // text told operators to run this "behind a trusted self-hosted
+        // proxy", a deployment path that does not exist on this transport.
+        // The word may still appear in the negating retraction ("no proxy
+        // path exists here"); what can never return is the advice itself.
+        $this->assertStringNotContainsString('Only use this behind', $warnings[0]);
+        $this->assertStringNotContainsString('behind a trusted self-hosted proxy', $warnings[0]);
+        $this->assertStringContainsString('CA store', $warnings[0], 'the warning must name the real accepted use (broken system CA store)');
+        $this->assertStringContainsString('ca_bundle', $warnings[0], 'the warning must point at the middle rung that repairs the posture');
+    }
+
+    /**
+     * phlix-myanimelist-013 acceptance handshake: a throwaway CA signs a
+     * server cert whose SAN is the pinned MAL host; a local TLS server holds
+     * it; the plugin's REAL dialed ssl context (built through the vendored
+     * ConnectionPool exactly as a production dial would) must complete a
+     * handshake against it when ca_bundle pins that CA — and the same
+     * context WITHOUT the pin must be refused by the system store. Together
+     * the two legs prove the cafile injection is operative, not decorative:
+     * verification stays ON and the anchor is what makes it pass.
+     */
+    public function test_ca_bundle_pin_completes_a_real_handshake_against_a_throwaway_ca(): void
+    {
+        $openssl = '/usr/bin/openssl';
+        if (!is_executable($openssl)) {
+            $this->markTestSkipped('no system openssl at /usr/bin/openssl to mint the throwaway CA');
+        }
+
+        $dir = (string) (sys_get_temp_dir() . '/mal-ca-' . bin2hex(random_bytes(4)));
+        $this->assertTrue(mkdir($dir, 0700, true));
+
+        try {
+            $run = static function (string $args) use ($openssl): void {
+                exec($openssl . ' ' . $args . ' 2>/dev/null', $out, $rc);
+                if ($rc !== 0) {
+                    self::markTestSkipped('openssl ' . $args . ' failed (rc=' . $rc . '); throwaway CA unavailable');
+                }
+            };
+
+            $run('req -x509 -newkey rsa:2048 -keyout ' . $dir . '/ca.key -out ' . $dir . '/ca.pem'
+                . ' -days 2 -nodes -subj "/CN=phlix-mal-throwaway-ca"'
+                . ' -addext "basicConstraints=critical,CA:TRUE"'
+                . ' -addext "keyUsage=critical,keyCertSign,cRLSign"');
+            $run('req -newkey rsa:2048 -keyout ' . $dir . '/server.key -out ' . $dir . '/server.csr'
+                . ' -nodes -subj "/CN=api.myanimelist.net"');
+            $run('x509 -req -in ' . $dir . '/server.csr -CA ' . $dir . '/ca.pem -CAkey ' . $dir . '/ca.key'
+                . ' -out ' . $dir . '/server.pem -days 2 -copy_extensions copy');
+
+            // Loopback TLS server on a free port; the cert it serves is signed
+            // ONLY by the throwaway CA, so the system store cannot verify it.
+            $server = null;
+            $port = 0;
+            for ($attempt = 0; $attempt < 3 && $server === null; $attempt++) {
+                $candidate = random_int(21000, 60000);
+                $probe = @stream_socket_server('tcp://127.0.0.1:' . $candidate, $pe, $ps);
+                if ($probe === false) {
+                    continue;
+                }
+                fclose($probe);
+
+                $proc = proc_open(
+                    [$openssl, 's_server', '-accept', (string) $candidate,
+                        '-cert', $dir . '/server.pem', '-key', $dir . '/server.key', '-www'],
+                    [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+                    $pipes
+                );
+                if (!is_resource($proc)) {
+                    continue;
+                }
+
+                $deadline = microtime(true) + 5.0;
+                while (microtime(true) < $deadline) {
+                    $c = @stream_socket_client('tcp://127.0.0.1:' . $candidate, $ce, $cs, 0.3);
+                    if (is_resource($c)) {
+                        fclose($c);
+                        $server = $proc;
+                        $port = $candidate;
+                        break;
+                    }
+                    usleep(100000);
+                }
+                if ($server === null) {
+                    proc_terminate($proc);
+                    proc_close($proc);
+                }
+            }
+
+            if ($server === null) {
+                $this->markTestSkipped('could not start a loopback openssl s_server');
+            }
+
+            try {
+                // Leg 1: the plugin's REAL dialed context with the bundle
+                // pinned — verification ON, anchor = throwaway CA.
+                $pinned = $this->dialedSslContext([
+                    'client_id' => 'test-id',
+                    'ca_bundle' => $dir . '/ca.pem',
+                ]);
+                $ctxPinned = stream_context_create($pinned);
+                $conn = @stream_socket_client(
+                    'ssl://127.0.0.1:' . $port,
+                    $en,
+                    $es,
+                    5.0,
+                    STREAM_CLIENT_CONNECT,
+                    $ctxPinned
+                );
+                $this->assertIsResource(
+                    $conn,
+                    'the ca_bundle-pinned strict context must complete a real handshake: ' . $es
+                );
+                if (is_resource($conn)) {
+                    fclose($conn);
+                }
+
+                // Leg 2 (control): the same strict arm WITHOUT the pin is
+                // refused — the throwaway CA is in no system store, so Leg 1
+                // passing is attributable to the injected cafile, not to a
+                // lax default that crept in.
+                $unpinned = $this->dialedSslContext(['client_id' => 'test-id']);
+                $ctxUnpinned = stream_context_create($unpinned);
+                $conn2 = @stream_socket_client(
+                    'ssl://127.0.0.1:' . $port,
+                    $en2,
+                    $es2,
+                    5.0,
+                    STREAM_CLIENT_CONNECT,
+                    $ctxUnpinned
+                );
+                $this->assertIsNotResource(
+                    $conn2,
+                    'verification must stay ON: the system store cannot verify the throwaway chain, '
+                    . 'and a ca_bundle-less dial must fail it'
+                );
+                if (is_resource($conn2)) {
+                    fclose($conn2);
+                }
+            } finally {
+                proc_terminate($server);
+                $status = proc_get_status($server);
+                $grace = microtime(true) + 2.0;
+                while (($status['running'] ?? false) && microtime(true) < $grace) {
+                    usleep(50000);
+                    $status = proc_get_status($server);
+                }
+                if ($status['running'] ?? false) {
+                    proc_terminate($server, SIGKILL);
+                }
+                proc_close($server);
+            }
+        } finally {
+            foreach (glob($dir . '/*') ?: [] as $f) {
+                unlink($f);
+            }
+            @rmdir($dir);
+        }
     }
 
     /**

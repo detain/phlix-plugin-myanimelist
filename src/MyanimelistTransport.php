@@ -237,9 +237,31 @@ final class MyanimelistTransport
      * disables verification; every other value — absent, null, true, or any
      * mistyped/ambiguous non-bool — resolves to `true`. Consumed by
      * {@see getHttpClient()} when it builds the pooled client's stream
-     * context; nothing re-reads the raw settings array afterwards.
+     * context; nothing re-reads the raw settings array afterwards. This is
+     * the RAW toggle: the EFFECTIVE posture additionally turns verification
+     * ON whenever {@see self::$caBundle} is set — precedence law on that
+     * docblock.
      */
     private bool $verifyTls;
+
+    /**
+     * CA-bundle trust anchor for the TLS middle rung (phlix-myanimelist-013),
+     * resolved ONCE at the constructor boundary from the `ca_bundle`
+     * setting: null means the system CA store (absent or blank delivery);
+     * any non-null value is a path the provider's settings intake already
+     * validated as a readable file.
+     *
+     * A bundle is an authentication posture, never a relaxation: when set,
+     * the effective TLS arm is STRICT — `verify_peer`/`verify_peer_name`
+     * stay on with the bundle pinned as the trust anchor — even if the raw
+     * {@see self::$verifyTls} toggle arrived as boolean false. A setting
+     * that ADDS trust must never be silently cancelled by the verify-off
+     * escape hatch, and the hatch's accepted use (a broken system CA store
+     * that verifies nothing correctly anyway) is exactly what the bundle
+     * repairs — so a private CA never has to trade peer authentication
+     * away on this credential-bearing path.
+     */
+    private ?string $caBundle;
 
     /**
      * The Client ID exactly as validated by the constructor boundary —
@@ -459,12 +481,16 @@ final class MyanimelistTransport
      *                                 host wires one. Fan-out closure owned by
      *                                 the provider (phlix-myanimelist-049
      *                                 decomposition, S-myanimelist-23).
+     * @param ?string  $caBundle     The pre-validated CA-bundle path, or null
+     *                               for the system CA store (boundary law on
+     *                               {@see self::$caBundle}).
      */
-    public function __construct(string $clientId, bool $verifyTls, \Closure $loggerProvider)
+    public function __construct(string $clientId, bool $verifyTls, \Closure $loggerProvider, ?string $caBundle = null)
     {
         $this->clientId = $clientId;
         $this->verifyTls = $verifyTls;
         $this->loggerProvider = $loggerProvider;
+        $this->caBundle = $caBundle;
         // Monotonic base (hrtime, seconds since an arbitrary boot-pinned
         // origin) for ALL measured intervals: immune to NTP corrections and
         // manual wall-clock steps, so a clock jump can never stretch or
@@ -1522,15 +1548,35 @@ final class MyanimelistTransport
             );
         }
 
-        if ($this->verifyTls === false) {
+        // The EFFECTIVE posture, not the raw toggle: a ca_bundle is an
+        // authentication setting and forces verification on regardless of
+        // use_ssl_verification (precedence law on self::$caBundle), so the
+        // warning below can only fire on the genuine verify-off arm.
+        if ($this->tlsVerifyOn() === false) {
             // Attribution: the channel is still TLS-encrypted; what is lost is
             // authentication of the PEER, so the credential reaches a server
             // whose identity nobody checked (MAL-09 wording).
+            //
+            // phlix-myanimelist-014: the accepted use is stated honestly. The
+            // old text advised "behind a trusted self-hosted proxy", but
+            // nothing on this path wires a proxy — the client is constructed
+            // with timeout/context keys only and the vendored line has no
+            // HTTP_PROXY handling, so an operator following that advice gets a
+            // DIRECT connection to the API with peer authentication dropped:
+            // strictly worse than the failure they were routing around. The
+            // real accepted use is a broken system CA store (verification
+            // cannot pass for environment reasons, not policy ones); the
+            // proper repair is ca_bundle, which keeps verification ON with a
+            // pinned trust anchor — this arm is the last resort below it.
             $this->log()?->warning(
                 'MAL plugin: use_ssl_verification is disabled, so TLS certificate '
-                . 'verification is OFF for ' . self::API_HOST . ' requests. Only use '
-                . 'this behind a trusted self-hosted proxy; the X-MAL-CLIENT-ID '
-                . 'credential then travels to a peer whose identity is not verified.'
+                . 'verification is OFF for ' . self::API_HOST . ' requests. This is '
+                . 'accepted only where the system CA store is broken and cannot '
+                . 'verify for environment reasons — set ca_bundle to a PEM trust '
+                . 'bundle instead, which keeps verification on with a pinned anchor; '
+                . 'no proxy path exists here, so disabling verification does not '
+                . 'route through one. The X-MAL-CLIENT-ID credential then travels '
+                . 'to a peer whose identity is not verified.'
             );
         }
 
@@ -1541,8 +1587,23 @@ final class MyanimelistTransport
             // would outlive our deadline — see the constant).
             'timeout' => self::HTTP_TIMEOUT_SEC,
             'connect_timeout' => self::HTTP_CONNECT_TIMEOUT_SEC,
-            'context' => self::tlsContext($this->verifyTls),
+            'context' => self::tlsContext($this->tlsVerifyOn(), $this->caBundle),
         ]);
+    }
+
+    /**
+     * The effective TLS verification posture: ON unless the raw toggle is
+     * off AND no CA bundle is pinned.
+     *
+     * This is the single point where the ca_bundle precedence law (docblock
+     * on {@see self::$caBundle}) is applied — every consumer (the warning
+     * arm and the stream context in getHttpClient(), the context itself)
+     * reads the effective value, so the bundle can never be cancelled by the
+     * escape hatch on one path and honored on another.
+     */
+    private function tlsVerifyOn(): bool
+    {
+        return $this->verifyTls || $this->caBundle !== null;
     }
 
     /**
@@ -1572,24 +1633,48 @@ final class MyanimelistTransport
      *   the posture on any path that does read the context, and survives a
      *   vendor switch to ctx-driven negotiation, without pretending to
      *   force the wire on the manual path today.
-     * The floor applies to BOTH arms below: the self-hosted-proxy escape
-     * hatch relaxes peer AUTHENTICATION, never protocol version.
+     * The floor applies to BOTH arms below: the verify-off escape hatch
+     * (broken system CA store — see the warning in getHttpClient(); the
+     * former "self-hosted proxy" justification was retracted by
+     * phlix-myanimelist-014, no proxy is wired on this path) relaxes peer
+     * AUTHENTICATION, never protocol version.
      *
-     * @param bool $verifyTls True to enforce certificate verification, false
-     *     only for the documented self-hosted-proxy escape hatch.
+     * ## ca_bundle — the middle rung (phlix-myanimelist-013)
+     *
+     * When a trust anchor is pinned, `cafile` enters the strict arm and
+     * verification stays ON: an operator whose MAL endpoint terminates
+     * behind a private CA pins that CA instead of dropping peer
+     * authentication wholesale. The bundle REPLACES the system store for
+     * this connection (PHP stream semantics), so the pinned anchor must
+     * actually sign the chain — fail-loud at handshake, never silently
+     * broadened. It is never added to the lax arm: the effective-posture
+     * gate in getHttpClient() makes a non-null bundle force the strict arm
+     * before this method is ever reached with $verifyTls false.
+     *
+     * @param bool    $verifyTls True to enforce certificate verification
+     *     (the effective posture: raw toggle OR pinned bundle), false only
+     *     for the documented broken-CA-store escape hatch.
+     * @param ?string $caBundle  PEM trust-bundle path to pin as `cafile`,
+     *     or null for the system CA store.
      *
      * @return array{ssl: array<string, mixed>} A complete `ssl` stream context.
      */
-    private static function tlsContext(bool $verifyTls): array
+    private static function tlsContext(bool $verifyTls, ?string $caBundle = null): array
     {
-        return ['ssl' => [
+        $ssl = [
             'verify_peer' => $verifyTls,
             'verify_peer_name' => $verifyTls,
             'allow_self_signed' => !$verifyTls,
             'SNI_enabled' => true,
             'peer_name' => self::API_HOST,
             'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
-        ]];
+        ];
+
+        if ($caBundle !== null) {
+            $ssl['cafile'] = $caBundle;
+        }
+
+        return ['ssl' => $ssl];
     }
 
     /**

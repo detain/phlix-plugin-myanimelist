@@ -98,7 +98,8 @@ credential walkthrough is *Getting a MyAnimeList Client ID* under Install.
 | Setting | Type | Required | Default | Tier | Description |
 |---------|------|----------|---------|------|-------------|
 | `client_id` | string (secret) | **Yes** | — | `standard` | Your MyAnimeList Client ID, sent verbatim as the `X-MAL-CLIENT-ID` header. Must be printable ASCII with no spaces (see the validation note below). |
-| `use_ssl_verification` | boolean | No | `true` | `advanced` | Verify TLS certificates when calling the MAL API. |
+| `use_ssl_verification` | boolean | No | `true` | `advanced` | Verify TLS certificates when calling the MAL API. Disable only as a last resort where the system CA store is broken and verification cannot pass for environment reasons — no proxy path is wired, so disabling does not route through one. Prefer `ca_bundle`, which keeps verification on. |
+| `ca_bundle` | string | No | *(blank — system CA store)* | `advanced` | Path to a PEM CA trust bundle pinning the MAL API's issuer (the middle rung for a private-CA TLS terminator: verification stays **on** with `cafile` pinned). A non-string or unreadable path is refused at the settings boundary; setting it forces verification on even if `use_ssl_verification` was disabled. |
 
 The plugin validates `client_id` at the settings boundary — the host loader
 delivers the persisted map through `configure()` before enabling (and

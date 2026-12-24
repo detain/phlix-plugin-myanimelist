@@ -54,9 +54,12 @@ use Workerman\Timer;
  *   entries are excluded from search results and unresolvable via details;
  *   the details `rating` classification is surfaced as `adult_rating` for
  *   host-side gating
- * - Optional SSL verification toggle (`use_ssl_verification`) for self-hosted
- *   proxies — honored via the HTTP client's TLS stream context; when disabled
- *   a warning is logged on client build (never silently unverified)
+ * - Optional SSL verification toggle (`use_ssl_verification`) and optional
+ *   CA-bundle trust anchor (`ca_bundle`, phlix-myanimelist-013) — honored
+ *   via the HTTP client's TLS stream context; when disabled a warning is
+ *   logged on client build (never silently unverified), and a pinned
+ *   bundle keeps verification ON (it overrides the raw toggle; the toggle's
+ *   accepted use is a broken system CA store, not a proxy — none is wired)
  * - No enable-time probe: the HTTP client is built lazily on first request
  *   (onEnable does zero network I/O, never waits on the rate limiter); a bad
  *   Client ID surfaces on the first lookup as a 4xx → "no results", never a
@@ -101,6 +104,9 @@ use Workerman\Timer;
  *   printable-ASCII string with no spaces — it is sent verbatim as the
  *   X-MAL-CLIENT-ID header, so anything else is refused at the boundary)
  * - use_ssl_verification: verify TLS certificates (optional, default true)
+ * - ca_bundle: path to a PEM CA trust bundle pinning the MAL API's issuer
+ *   (optional, default none = system CA store; a non-string or unreadable
+ *   path is refused at the boundary, and setting it forces verification ON)
  *
  * ## Protocol notes
  *
@@ -257,7 +263,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * ({@see self::applySettings()}). Construction performs zero network I/O
      * on either path; the HTTP client is only built lazily on first request.
      *
-     * @param array{client_id?: mixed, use_ssl_verification?: mixed}|null $settings
+     * @param array{client_id?: mixed, use_ssl_verification?: mixed, ca_bundle?: mixed}|null $settings
      *        Settings map at a boundary — the per-key law is documented on
      *        {@see self::configure()}. Null is the autowire shape (intake
      *        deferred to configure()); an EMPTY array is not — it is an
@@ -290,7 +296,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * instance per enable cycle, so re-delivery is the intake's own contract
      * for hosts/tests that drive it twice on one object.
      *
-     * @param array{client_id?: mixed, use_ssl_verification?: mixed} $settings
+     * @param array{client_id?: mixed, use_ssl_verification?: mixed, ca_bundle?: mixed} $settings
      *        Raw persisted settings map. The MAP is tolerated in any partial
      *        or wrongly-typed shape — that is precisely what this boundary
      *        validates: client_id must arrive as a string (a non-string value
@@ -298,7 +304,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      *        use_ssl_verification disables verification only when it is
      *        exactly boolean false — any other value of any type keeps
      *        verification on (fail-safe; coercion table on
-     *        {@see MyanimelistTransport::$verifyTls}).
+     *        {@see MyanimelistTransport::$verifyTls}). ca_bundle is the
+     *        optional trust anchor: absent or blank means the system CA
+     *        store; a non-string or a path that is not a readable file
+     *        throws at the boundary, and any accepted value keeps
+     *        verification ON regardless of the raw toggle (precedence law on
+     *        {@see MyanimelistTransport::$caBundle}).
      *
      * @throws \InvalidArgumentException
      */
@@ -312,12 +323,13 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * positional compat door and {@see self::configure()}): parses and
      * validates the plugin settings at the boundary (the fail-loud Client-ID
      * rules are documented inline below; the `use_ssl_verification`
-     * coercion table lives on {@see MyanimelistTransport::$verifyTls}),
+     * coercion table lives on {@see MyanimelistTransport::$verifyTls} and
+     * the `ca_bundle` trust-anchor law on {@see MyanimelistTransport::$caBundle}),
      * then wires the credential-bearing transport: MyanimelistTransport owns
      * every request, cache, rate-limit, retry, and coroutine-regime concern;
      * the logger and time-control seams on this class delegate inward to it.
      *
-     * @param array{client_id?: mixed, use_ssl_verification?: mixed} $settings
+     * @param array{client_id?: mixed, use_ssl_verification?: mixed, ca_bundle?: mixed} $settings
      *
      * @throws \InvalidArgumentException
      */
@@ -373,7 +385,42 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         // disable turns verification off — fail-safe for every other value.
         $verifyTls = ($settings['use_ssl_verification'] ?? true) !== false;
 
-        $this->transport = new MyanimelistTransport($clientId, $verifyTls, fn (): ?LoggerInterface => $this->logger);
+        // ca_bundle trust-anchor boundary parse (phlix-myanimelist-013,
+        // law on MyanimelistTransport::$caBundle): absent or blank means the
+        // system CA store — the pre-setting posture, unchanged. A delivered
+        // value is trusted material, so it is policed like client_id:
+        // non-string is refused rather than coerced (an array would stringify
+        // to junk stream context bytes), and a path that is not a readable
+        // regular file is refused at the boundary instead of failing every
+        // handshake later with an opaque "cannot load CA file". A typo'd
+        // bundle must never silently degrade to the system store: that is
+        // the same advertised-vs-real bug class as the inert verify_ssl.
+        $rawCaBundle = $settings['ca_bundle'] ?? null;
+        $caBundle = null;
+        if ($rawCaBundle !== null && $rawCaBundle !== '') {
+            if (!is_string($rawCaBundle)) {
+                throw new \InvalidArgumentException(
+                    'MyAnimeList plugin "ca_bundle" setting must be a string path to a '
+                    . 'PEM trust bundle; received ' . get_debug_type($rawCaBundle) . '.'
+                );
+            }
+
+            $caBundle = trim($rawCaBundle);
+            if ($caBundle === '') {
+                // Whitespace-only is a blank delivery: system CA store.
+                $caBundle = null;
+            } elseif (!is_file($caBundle) || !is_readable($caBundle)) {
+                throw new \InvalidArgumentException(
+                    'MyAnimeList plugin "ca_bundle" points at "' . $caBundle
+                    . '", which is not a readable file. The CA bundle is the TLS trust '
+                    . 'anchor for the credential-bearing path — a broken path is refused '
+                    . 'at the settings boundary instead of failing every handshake later. '
+                    . 'Leave the setting blank to use the system CA store.'
+                );
+            }
+        }
+
+        $this->transport = new MyanimelistTransport($clientId, $verifyTls, fn (): ?LoggerInterface => $this->logger, $caBundle);
 
         // A re-delivery rotates the credential, and the final-map memo is
         // derived state over the PREVIOUS transport's cached bodies — drop it

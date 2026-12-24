@@ -22,7 +22,7 @@ Every request carries an `X-MAL-CLIENT-ID` header with your MyAnimeList Client I
 - **Episode info** — episode count and average episode runtime
 - **Synopsis** — long-form description text
 - **No SDK** — plain HTTP/JSON against the MAL REST API via the vendored
-  [`workerman/http-client`](https://github.com/walkor/http-client) async client
+  [`workerman/http-client`](https://github.com/workerman-php/http-client) async client
   (`Workerman\Http\Client` over pooled HTTPS), not PHP stream wrappers.
 
 ## Runtime requires
@@ -31,7 +31,7 @@ The full require set, verbatim from `composer.json` — a host missing any of it
 fails at install or at first request, not silently:
 
 - `php` `>=8.3`
-- `detain/phlix-shared` `^0.59.0`
+- `detain/phlix-shared` `^0.60.0`
 - `ext-mbstring` — scoring and title normalization (`mb_strtolower`,
   `mb_strlen`) fatal without it
 - `ext-openssl` — the MAL API is HTTPS-only through the pooled client
@@ -41,7 +41,7 @@ fails at install or at first request, not silently:
 - `workerman/workerman` `^5.1.11` — the async client's timer:
   `Workerman\Timer::sleep()` is used directly for rate-limit pauses
 
-This is why Install step 4 runs `composer install`. The async HTTP wait and the
+This is why Install step 4 runs `composer install --no-dev`. The async HTTP wait and the
 rate-limit pauses additionally rely on the **Swoole coroutine runtime hooks**
 (`ext-swoole`, suggested in `composer.json`) being active in the resident
 worker; unhooked, both are real blocking calls — see *Coroutine regime gate*
@@ -295,7 +295,14 @@ This plugin is based on [`phlix-plugin-example`](https://github.com/detain/phlix
 1. Fork or copy this repository.
 2. Edit `plugin.json` — pick a new `name` (must start with `phlix-plugin-`) and change `entry` to your FQCN. Set `version` to your own starting version (a new fork begins its own version line, e.g. `0.1.0`).
 3. Edit `composer.json` — rename the package, update PSR-4 autoload prefix.
-4. Replace `src/MyanimelistMetadataProvider.php` with your own implementation — and handle `src/MyanimelistMetadataProviderAdapter.php` too: its `use` statements and type-hints pin the provider FQCN, so it must be replaced or renamed along with the provider it wraps.
+4. Replace all five `src/` files — each one speaks MyAnimeList today:
+   - `src/MyanimelistMetadataProvider.php` — the provider core; replace with your own implementation.
+   - `src/MyanimelistMetadataProviderAdapter.php` — its `use` statements and type-hints pin the provider FQCN, so it must be replaced or renamed along with the provider it wraps.
+   - `src/MyanimelistTransport.php` — the pooled async HTTP layer: the MAL-specific constants `API_HOST`, the `X-MAL-CLIENT-ID` header name and `USER_AGENT` must be retargeted to your upstream API.
+   - `src/MyanimelistScorer.php` — search-candidate scoring: the `limit=100` window cap, the `paging.next` page-walk budget and the next-URL host/port pin (which keeps the credential header from riding to another origin) are MAL protocol facts — retarget or remove them.
+   - `src/MyanimelistMapper.php` — response mapping: the `fields=` detail-field list and the `node`/`data` response shapes are MAL's — retarget every field path to your API's shapes.
+
+   A forker who replaces only the provider and the adapter ships a plugin that still talks to MAL's servers.
 5. Run tests: `composer install && vendor/bin/phpunit`.
 
 ## Testing

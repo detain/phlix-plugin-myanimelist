@@ -582,6 +582,7 @@ final class MyanimelistTransport
         $this->coroutineHooksActiveMemo = null;
         $this->coroutineRefusalLogged = false;
     }
+
     /**
      * Drops the plugin's own per-connection state; the provider's
      * onDisable() calls this (S-myanimelist-23).

@@ -448,6 +448,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         return $this->transport;
     }
+
     /**
      * Inject an optional PSR-3 logger.
      */
@@ -455,6 +456,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->logger = $logger;
     }
+
     /**
      * Test seam: installs a deterministic monotonic clock.
      * Delegates to MyanimelistTransport::setClockForTest.
@@ -463,6 +465,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->transport()->setClockForTest($clock);
     }
+
     /**
      * Test seam: swaps the rate-limit sleep implementation.
      * Delegates to MyanimelistTransport::setTimerSleepForTest.
@@ -471,6 +474,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->transport()->setTimerSleepForTest($timerSleep);
     }
+
     /**
      * Test seam: swaps the flight-await wait tick.
      * Delegates to MyanimelistTransport::setWaitTickForTest.
@@ -479,6 +483,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->transport()->setWaitTickForTest($waitTick);
     }
+
     /**
      * Test seam: installs a coroutine-hooks regime probe (resets the memo
      * in the transport). Delegates to
@@ -488,6 +493,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->transport()->setCoroutineHooksProbeForTest($probe);
     }
+
     /**
      * Test seam: installs the native-coroutine context probe.
      * Delegates to MyanimelistTransport::setCoroutineContextProbeForTest.
@@ -496,6 +502,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->transport()->setCoroutineContextProbeForTest($probe);
     }
+
     /**
      * Enables the provider: clears the disabled latch, re-arms the regime
      * memo and warn-once latch on the transport, wires the host logger when
@@ -528,6 +535,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         $this->registerWithMetadataManager($container);
     }
+
     /**
      * Best-effort adapter registration with the host MetadataManager when
      * the container carries one; failures degrade to enabled-but-not
@@ -562,6 +570,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             );
         }
     }
+
     /**
      * Lazily builds the metadata adapter wrapping this provider; memoized
      * because the host treats the adapter instance as an identity.
@@ -632,6 +641,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return ['series', 'movie'];
     }
+
     /**
      * MetadataSourceInterface search: ranked candidates for a title query.
      *
@@ -675,6 +685,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         return $results;
     }
+
     /**
      * MetadataSourceInterface details for a canonical MAL id.
      */
@@ -682,6 +693,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->adapter()->getDetails($externalId, $options);
     }
+
     /**
      * MetadataSourceInterface images: canonical picture groups.
      */
@@ -689,6 +701,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->normalizeImageGroups($this->adapter()->getImages($externalId));
     }
+
     /**
      * Exact-or-null MAL id for a title (phlix-myanimelist-011: trim once,
      * lowercase; never re-normalizes per attempt). Returns null when the
@@ -717,6 +730,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         // Use the existing private implementation
         return $this->findIdByTitleInternal($trimmed);
     }
+
     /**
      * Ranked candidate ids for a title, capped at $maxResults.
      * @param string $title      Anime title to search for.
@@ -736,6 +750,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         return array_slice($this->searchRankedCandidates($trimmed), 0, $maxResults);
     }
+
     /**
      * Internal metadata shape for one canonical MAL id (empty on miss).
      *
@@ -776,6 +791,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         return $mapped;
     }
+
     /**
      * Disables the provider and drops all per-connection state through the
      * transport (caches, in-flight joins, and the pooled HTTP client); see
@@ -799,6 +815,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return [];
     }
+
     /**
      * Deprecated file-name lookup kept for legacy EXTERNAL callers only:
      * extracts a candidate title, finds the id, fetches details, maps to the
@@ -871,6 +888,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->transport()->httpGetJson($url);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::requestAndWait (S-myanimelist-23).
      * @param string $url
@@ -880,11 +898,13 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->transport()->requestAndWait($url);
     }
+
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::getHttpClient (S-myanimelist-23). */
     protected function getHttpClient(): Client
     {
         return $this->transport()->getHttpClient();
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::enforceRateLimit (S-myanimelist-23).
      * @return bool true = the caller may issue; false = deferred by back-off
@@ -894,6 +914,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->transport()->enforceRateLimit();
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::recordRetryAfterFromResponse (S-myanimelist-23).
      * @param Response $response
@@ -903,11 +924,13 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->transport()->recordRetryAfterFromResponse($response);
     }
+
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::coroutineHooksActive (S-myanimelist-23). */
     protected function coroutineHooksActive(): bool
     {
         return $this->transport()->coroutineHooksActive();
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistScorer::scoreSearchResults (S-myanimelist-23).
      * @param array<string, mixed> $response
@@ -918,6 +941,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->scorer->scoreSearchResults($response, $query);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistScorer::scoreCandidateTitles (S-myanimelist-23).
      * @param array<int, string> $titles
@@ -929,6 +953,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->scorer->scoreCandidateTitles($titles, $queryLower, $queryLen);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::formatByteSize (S-myanimelist-23).
      * @param int|numeric-string $bytes
@@ -937,6 +962,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return MyanimelistTransport::formatByteSize($bytes);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::estimateRetainedBytes (S-myanimelist-23).
      * @param array<array-key, mixed> $data
@@ -946,11 +972,13 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return MyanimelistTransport::estimateRetainedBytes($data);
     }
+
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::scrubForLog (S-myanimelist-23). */
     private function scrubForLog(string $message): string
     {
         return MyanimelistTransport::scrubForLog($message);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::readMemoryAnswer (S-myanimelist-23).
      * @param string $cacheKey
@@ -961,6 +989,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->transport()->readMemoryAnswer($cacheKey);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::awaitFlight (S-myanimelist-23).
      * @param string $cacheKey
@@ -970,6 +999,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->transport()->awaitFlight($cacheKey);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::handleResponseObject (S-myanimelist-23).
      * @param string $cacheKey
@@ -980,16 +1010,19 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->transport()->handleResponseObject($cacheKey, $response);
     }
+
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::detectCoroutineHooks (S-myanimelist-23). */
     private static function detectCoroutineHooks(): bool
     {
         return MyanimelistTransport::detectCoroutineHooks();
     }
+
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::detectNativeCoroutine (S-myanimelist-23). */
     private static function detectNativeCoroutine(): bool
     {
         return MyanimelistTransport::detectNativeCoroutine();
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistMapper::normalizeImageGroups (S-myanimelist-23).
      * @param array<array-key, array<array-key, array<string, mixed>>> $groups
@@ -999,6 +1032,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->mapper->normalizeImageGroups($groups);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistMapper::parseAnimeResponse (S-myanimelist-23).
      * @param array<string, mixed> $raw
@@ -1008,6 +1042,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->mapper->parseAnimeResponse($raw);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistMapper::extractFanartUrl (S-myanimelist-23).
      * @param array<string, mixed> $raw
@@ -1017,11 +1052,13 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->mapper->extractFanartUrl($raw);
     }
+
     /** @internal Reflection-pinned seam; lives on MyanimelistMapper::extractAnimeName (S-myanimelist-23). */
     private function extractAnimeName(string $filePath): ?string
     {
         return $this->mapper->extractAnimeName($filePath);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistMapper::mapToMetadataReturn (S-myanimelist-23).
      * @param array<string, mixed> $anime
@@ -1031,6 +1068,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->mapper->mapToMetadataReturn($anime);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistMapper::mapType (S-myanimelist-23).
      * @param mixed $mediaType
@@ -1040,6 +1078,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->mapper->mapType($mediaType);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistMapper::mapStatus (S-myanimelist-23).
      * @param mixed $status
@@ -1049,6 +1088,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->mapper->mapStatus($status);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistMapper::mapRuntimeTicks (S-myanimelist-23).
      * @param mixed $seconds
@@ -1058,6 +1098,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->mapper->mapRuntimeTicks($seconds);
     }
+
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistMapper::httpsUrl (S-myanimelist-23).
      * @param mixed $value
@@ -1067,6 +1108,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->mapper->httpsUrl($value);
     }
+
     /**
      * Internal: find a MAL anime ID by title via the search endpoint.
      *
@@ -1087,6 +1129,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         return $ranked === [] ? null : $ranked[0]['id'];
     }
+
     /**
      * Ranked candidates for a title. The page walk itself lives on
      * MyanimelistScorer::searchRankedCandidates(); this seam hands it the
@@ -1099,6 +1142,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return $this->scorer->searchRankedCandidates($title, fn (string $url): ?array => $this->httpGetJson($url));
     }
+
     /**
      * Fetch full anime details from MAL by ID.
      *
@@ -1115,6 +1159,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         return $this->parseAnimeResponse($response);
     }
+
     /**
      * The details endpoint URL for one canonical MAL id — the single place
      * the URL is composed, so the memo key below can never address a
@@ -1128,6 +1173,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return self::API_BASE . '/anime/' . $malId . '?fields=' . MyanimelistMapper::DETAIL_FIELDS;
     }
+
     /**
      * The memo/cache key for one details request: md5 of the URL, the exact
      * key law {@see MyanimelistTransport::httpGetJson()} uses for its own
@@ -1141,6 +1187,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         return md5($this->detailsUrl($malId));
     }
+
     /**
      * Fresh memo hit for a cacheKey, or null on miss/expiry.
      *
@@ -1168,6 +1215,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         return $mapped;
     }
+
     /**
      * Record the final map for a cacheKey, capped at
      * {@see MAP_MEMO_MAX_ENTRIES} with oldest-inserted eviction — the same
@@ -1192,6 +1240,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             }
         }
     }
+
     /**
      * Canonicalise a candidate MAL anime ID to a positive int, or null.
      *

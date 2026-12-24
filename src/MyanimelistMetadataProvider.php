@@ -642,12 +642,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param string $url
      * @return Response|null
      */
-    public function requestAndWait(string $url): ?Response
+    protected function requestAndWait(string $url): ?Response
     {
         return $this->transport->requestAndWait($url);
     }
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::getHttpClient (S-myanimelist-23). */
-    public function getHttpClient(): Client
+    protected function getHttpClient(): Client
     {
         return $this->transport->getHttpClient();
     }
@@ -655,7 +655,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::enforceRateLimit (S-myanimelist-23).
      * @return void
      */
-    public function enforceRateLimit(): void
+    protected function enforceRateLimit(): void
     {
         $this->transport->enforceRateLimit();
     }
@@ -664,12 +664,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param Response $response
      * @return void
      */
-    public function recordRetryAfterFromResponse(Response $response): void
+    protected function recordRetryAfterFromResponse(Response $response): void
     {
         $this->transport->recordRetryAfterFromResponse($response);
     }
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::coroutineHooksActive (S-myanimelist-23). */
-    public function coroutineHooksActive(): bool
+    protected function coroutineHooksActive(): bool
     {
         return $this->transport->coroutineHooksActive();
     }
@@ -690,7 +690,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param int $queryLen
      * @return int
      */
-    public function scoreCandidateTitles(array $titles, string $queryLower, int $queryLen): int
+    protected function scoreCandidateTitles(array $titles, string $queryLower, int $queryLen): int
     {
         return $this->scorer->scoreCandidateTitles($titles, $queryLower, $queryLen);
     }
@@ -698,7 +698,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::formatByteSize (S-myanimelist-23).
      * @param int|numeric-string $bytes
      */
-    public static function formatByteSize(int|string $bytes): string
+    protected static function formatByteSize(int|string $bytes): string
     {
         return MyanimelistTransport::formatByteSize($bytes);
     }
@@ -707,12 +707,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param array<array-key, mixed> $data
      * @return int
      */
-    public static function estimateRetainedBytes(array $data): int
+    protected static function estimateRetainedBytes(array $data): int
     {
         return MyanimelistTransport::estimateRetainedBytes($data);
     }
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::scrubForLog (S-myanimelist-23). */
-    public function scrubForLog(string $message): string
+    private function scrubForLog(string $message): string
     {
         return MyanimelistTransport::scrubForLog($message);
     }
@@ -722,7 +722,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @return array{hit: bool, value: array<string, mixed>|null} Cached answer
      *     carrier; see MyanimelistTransport::readMemoryAnswer.
      */
-    public function readMemoryAnswer(string $cacheKey): array
+    private function readMemoryAnswer(string $cacheKey): array
     {
         return $this->transport->readMemoryAnswer($cacheKey);
     }
@@ -731,7 +731,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param string $cacheKey
      * @return bool
      */
-    public function awaitFlight(string $cacheKey): bool
+    private function awaitFlight(string $cacheKey): bool
     {
         return $this->transport->awaitFlight($cacheKey);
     }
@@ -741,17 +741,17 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param Response $response
      * @return array<string, mixed>|null
      */
-    public function handleResponseObject(string $cacheKey, Response $response): ?array
+    private function handleResponseObject(string $cacheKey, Response $response): ?array
     {
         return $this->transport->handleResponseObject($cacheKey, $response);
     }
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::detectCoroutineHooks (S-myanimelist-23). */
-    public static function detectCoroutineHooks(): bool
+    private static function detectCoroutineHooks(): bool
     {
         return MyanimelistTransport::detectCoroutineHooks();
     }
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::detectNativeCoroutine (S-myanimelist-23). */
-    public static function detectNativeCoroutine(): bool
+    private static function detectNativeCoroutine(): bool
     {
         return MyanimelistTransport::detectNativeCoroutine();
     }
@@ -778,7 +778,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param array<string, mixed> $raw
      * @return string|null
      */
-    public function extractFanartUrl(array $raw): ?string
+    protected function extractFanartUrl(array $raw): ?string
     {
         return $this->mapper->extractFanartUrl($raw);
     }
@@ -801,7 +801,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param mixed $mediaType
      * @return string|null
      */
-    public function mapType(mixed $mediaType): ?string
+    protected function mapType(mixed $mediaType): ?string
     {
         return $this->mapper->mapType($mediaType);
     }
@@ -810,7 +810,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param mixed $status
      * @return string|null
      */
-    public function mapStatus(mixed $status): ?string
+    protected function mapStatus(mixed $status): ?string
     {
         return $this->mapper->mapStatus($status);
     }
@@ -819,7 +819,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param mixed $seconds
      * @return int|null
      */
-    public function mapRuntimeTicks(mixed $seconds): ?int
+    protected function mapRuntimeTicks(mixed $seconds): ?int
     {
         return $this->mapper->mapRuntimeTicks($seconds);
     }
@@ -828,7 +828,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param mixed $value
      * @return string|null
      */
-    public function httpsUrl(mixed $value): ?string
+    private function httpsUrl(mixed $value): ?string
     {
         return $this->mapper->httpsUrl($value);
     }

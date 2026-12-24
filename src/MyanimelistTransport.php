@@ -190,6 +190,26 @@ final class MyanimelistTransport
     private const NEGATIVE_CACHE_TTL_SEC = 60.0;
 
     /**
+     * Number of head entries each cache write inspects for expiry.
+     *
+     * phlix-myanimelist-022 (S-mal-016): a lapsed TTL used to bound only
+     * freshness, never residency — the dead entry left memory only when a
+     * read of that exact key dropped it or the 512-cap LRU eviction happened
+     * to grind to it, one victim per write. So a keyspace that went cold
+     * parked stale decoded structures (up to the full 512 × 256 KiB nominal
+     * worst case) for the rest of the enable generation, and the disable path
+     * ({@see dropState()}) was the only full purge. Every write now sweeps a
+     * bounded sample from the insertion-order head of its map — the LRU end,
+     * where never-touched entries sink because fresh reads re-insert their
+     * hit at the back (phlix-myanimelist-024).
+     *
+     * The bound keeps the sweep O(1) per write: at 32 entries a fully dead
+     * 512-entry map drains in 16 writes, while a fully fresh map pays only
+     * 32 expiry comparisons.
+     */
+    private const EXPIRY_SWEEP_SAMPLE = 32;
+
+    /**
      * Poll interval (seconds) of the cooperative-wait loop that awaits an
      * async HTTP response. 1ms matches the host convention in
      * phlix-server/CLAUDE.md.
@@ -253,7 +273,10 @@ final class MyanimelistTransport
      * phlix-myanimelist-024), so a resident worker's view of MAL cannot
      * freeze at a stale snapshot or grow without bound. Each cached entry is
      * additionally bounded by {@see CACHE_MAX_ENTRY_DECODED_BYTES} on its
-     * retained decoded size (phlix-myanimelist-004).
+     * retained decoded size (phlix-myanimelist-004). Lapsed entries are also
+     * dropped opportunistically by {@see sweepExpiredCacheEntries()} on every
+     * write, so residency tracks the LIVE keyspace, not merely freshness
+     * (phlix-myanimelist-022).
      *
      * @var array<string, array{0: array<string, mixed>, 1: float}>
      */
@@ -278,7 +301,9 @@ final class MyanimelistTransport
      *
      * Unlike {@see self::$cache}, reads here never re-insert: entries are
      * fixed-size stamps with an absolute expiry, so FIFO order is enough to
-     * police the (shared) count bound.
+     * police the (shared) count bound. Aged stamps are additionally dropped
+     * by {@see sweepExpiredTombstones()} on every 404 write
+     * (phlix-myanimelist-022).
      *
      * @var array<string, float>
      */
@@ -835,6 +860,50 @@ final class MyanimelistTransport
     }
 
     /**
+     * Opportunistic expired-entry sweep on the positive-cache write leg
+     * (phlix-myanimelist-022, S-mal-016).
+     *
+     * Drops entries whose TTL lapsed inside a bounded head sample of the map
+     * ({@see EXPIRY_SWEEP_SAMPLE}) before the new entry is parked, so a keyspace
+     * that went cold stops holding dead decoded structures until the next
+     * disable cycle. The head is the LRU end — fresh reads re-insert their hit
+     * at the back (phlix-myanimelist-024) — so never-touched entries sink
+     * exactly where the sample looks. The expiry rule mirrors
+     * {@see readMemoryAnswer()} (same test, same clock base), and the sweep
+     * runs only under the same generation seal as the write beside it.
+     */
+    private function sweepExpiredCacheEntries(float $now): void
+    {
+        /** @var array<string, array{0: array<string, mixed>, 1: float}> $sample */
+        $sample = array_slice($this->cache, 0, self::EXPIRY_SWEEP_SAMPLE, true);
+        foreach ($sample as $key => $entry) {
+            if ($now - $entry[1] >= self::CACHE_TTL_SEC) {
+                unset($this->cache[$key]);
+            }
+        }
+    }
+
+    /**
+     * Opportunistic expired-tombstone sweep on the negative-cache write leg
+     * (phlix-myanimelist-022, S-mal-016).
+     *
+     * Same bounded head sample as {@see sweepExpiredCacheEntries()}; tombstones
+     * are FIFO-ordered (reads never re-insert), so the head is where the
+     * oldest — first-to-lapse — stamps sit. The expiry rule mirrors
+     * {@see readMemoryAnswer()}'s aged-tombstone arm.
+     */
+    private function sweepExpiredTombstones(float $now): void
+    {
+        /** @var array<string, float> $sample */
+        $sample = array_slice($this->negativeCache, 0, self::EXPIRY_SWEEP_SAMPLE, true);
+        foreach ($sample as $key => $expiresAt) {
+            if ($now >= $expiresAt) {
+                unset($this->negativeCache[$key]);
+            }
+        }
+    }
+
+    /**
      * Cooperatively wait out the flight another caller started for this URL.
      *
      * Same deadline idiom as {@see requestAndWait()}: a leader whose flight
@@ -1190,7 +1259,12 @@ final class MyanimelistTransport
             // and 401/403 stay unbudgeted so an auth repair takes effect
             // immediately.
             if ($status === 404 && !$this->sealed($flightGeneration)) {
-                $this->negativeCache[$cacheKey] = ($this->clock)() + self::NEGATIVE_CACHE_TTL_SEC;
+                // phlix-myanimelist-022 (S-mal-016): same bounded head-sample
+                // sweep on the tombstone leg — lapsed stamps leave residency at
+                // the next 404 write instead of riding the FIFO cap.
+                $now = ($this->clock)();
+                $this->sweepExpiredTombstones($now);
+                $this->negativeCache[$cacheKey] = $now + self::NEGATIVE_CACHE_TTL_SEC;
 
                 // Fixed-size stamps; FIFO order is enough to police the cap.
                 if (count($this->negativeCache) > self::CACHE_MAX_ENTRIES) {
@@ -1287,7 +1361,12 @@ final class MyanimelistTransport
         // but never parks it — the response was earned under a previous
         // enable and must not populate the fresh generation's cache.
         if (!$this->sealed($flightGeneration)) {
-            $this->cache[$cacheKey] = [$decoded, ($this->clock)()];
+            // phlix-myanimelist-022 (S-mal-016): every write first drops
+            // expired entries from a bounded head sample, so lapsed-TTL
+            // residue drains without waiting for the disable purge.
+            $now = ($this->clock)();
+            $this->sweepExpiredCacheEntries($now);
+            $this->cache[$cacheKey] = [$decoded, $now];
 
             // Cap the cache: PHP arrays preserve insertion order, and fresh reads
             // re-insert the hit entry (phlix-myanimelist-024), so the first key is

@@ -1185,6 +1185,152 @@ final class MyanimelistTransportTest extends TestCase
     }
 
     /**
+     * phlix-myanimelist-022 (S-mal-016): each cache write sweeps expired
+     * entries from a bounded head sample (EXPIRY_SWEEP_SAMPLE=32 — literal
+     * pin, rotate with the constant). Seeded 40 fully-lapsed entries: the
+     * first 32 leave residency with the write, the 8 past the sample bound
+     * survive it — the sweep is opportunistic, not a full pass.
+     */
+    public function test_write_leg_sweeps_expired_entries_from_the_bounded_head_sample(): void
+    {
+        $provider = $this->makeProvider([
+            'api.myanimelist.net' => new Response(200, [], '{"id":7,"title":"Fresh"}'),
+        ]);
+        $provider->setClockForTest(static fn(): float => 1000.0);
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $cacheProp = $ref->getProperty('cache');
+        $cacheProp->setAccessible(true);
+
+        $seed = [];
+        for ($i = 0; $i < 40; $i++) {
+            // Stamp one full TTL back: lapsed under the read-leg rule
+            // (now - stamp >= CACHE_TTL_SEC), so the sweep must see them dead.
+            $seed['seed-' . $i] = [['seed' => $i], 1000.0 - 3600.0];
+        }
+        $cacheProp->setValue($this->transportOf($provider), $seed);
+
+        $provider->httpGetJson('https://api.myanimelist.net/v2/anime/7');
+
+        /** @var array<string, array{0: array<string, mixed>, 1: float}> $cache */
+        $cache = $cacheProp->getValue($this->transportOf($provider));
+        for ($i = 0; $i < 32; $i++) {
+            $this->assertArrayNotHasKey('seed-' . $i, $cache, 'expired entry ' . $i . ' inside the sample must be swept');
+        }
+        for ($i = 32; $i < 40; $i++) {
+            $this->assertArrayHasKey('seed-' . $i, $cache, 'entry past the 32-wide sample bound must survive this write');
+        }
+        $this->assertArrayHasKey(md5('https://api.myanimelist.net/v2/anime/7'), $cache);
+        $this->assertCount(9, $cache);
+    }
+
+    /**
+     * The acceptance law for phlix-myanimelist-022: a hot keyspace whose
+     * TTLs have all lapsed converges to bounded LIVE residency through
+     * ordinary writes alone — no disable cycle. A full 512-entry map of dead
+     * stamps plus 20 fresh lookups must end holding exactly those 20, where
+     * the old lazy-drop/one-LRU-evict-per-write posture would have left 492
+     * stale-but-retained structures parked behind the cap.
+     */
+    public function test_lapsed_hot_keyspace_converges_to_bounded_live_residency_without_a_disable_cycle(): void
+    {
+        $provider = $this->makeProvider([
+            'api.myanimelist.net' => new Response(200, [], '{"id":7,"title":"Fresh"}'),
+        ]);
+        $provider->setClockForTest(static fn(): float => 1000.0);
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $cacheProp = $ref->getProperty('cache');
+        $cacheProp->setAccessible(true);
+
+        $seed = [];
+        for ($i = 0; $i < 512; $i++) {
+            $seed['seed-' . $i] = [['seed' => $i], 1000.0 - 3600.0];
+        }
+        $cacheProp->setValue($this->transportOf($provider), $seed);
+
+        for ($i = 1; $i <= 20; $i++) {
+            $provider->httpGetJson('https://api.myanimelist.net/v2/anime/' . $i);
+        }
+
+        /** @var array<string, array{0: array<string, mixed>, 1: float}> $cache */
+        $cache = $cacheProp->getValue($this->transportOf($provider));
+        $this->assertCount(20, $cache, 'residency must converge to the live writes: 16 sweeps drain all 512 dead seeds');
+        foreach ($cache as $key => $entry) {
+            $this->assertStringNotContainsString('seed-', (string) $key);
+            $this->assertLessThan(3600.0, 1000.0 - $entry[1], 'every resident entry is fresh');
+        }
+    }
+
+    /**
+     * phlix-myanimelist-022 (S-mal-016) on the tombstone leg: a 404 write
+     * sweeps aged stamps from the same bounded head sample. FIFO order means
+     * the head holds the first-to-lapse entries; fresh future stamps inside
+     * the sample are never touched.
+     */
+    public function test_tombstone_write_sweeps_aged_stamps_from_the_bounded_head_sample(): void
+    {
+        $provider = $this->makeProvider([
+            'api.myanimelist.net' => new Response(404, [], '{"error":"not_found"}'),
+        ]);
+        $provider->setClockForTest(static fn(): float => 1000.0);
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $negProp = $ref->getProperty('negativeCache');
+        $negProp->setAccessible(true);
+
+        $seed = [];
+        for ($i = 0; $i < 40; $i++) {
+            // Expiry at or before "now": lapsed under the read-leg rule
+            // (now >= stamp), so the sweep must drop them.
+            $seed['seed-' . $i] = 1000.0;
+        }
+        $negProp->setValue($this->transportOf($provider), $seed);
+
+        $provider->httpGetJson('https://api.myanimelist.net/v2/anime/999999');
+
+        /** @var array<string, float> $negative */
+        $negative = $negProp->getValue($this->transportOf($provider));
+        for ($i = 0; $i < 32; $i++) {
+            $this->assertArrayNotHasKey('seed-' . $i, $negative, 'aged tombstone ' . $i . ' inside the sample must be swept');
+        }
+        for ($i = 32; $i < 40; $i++) {
+            $this->assertArrayHasKey('seed-' . $i, $negative, 'tombstone past the sample bound must survive this write');
+        }
+        $this->assertArrayHasKey(md5('https://api.myanimelist.net/v2/anime/999999'), $negative);
+        $this->assertCount(9, $negative);
+    }
+
+    /**
+     * Fresh tombstones inside the sample window are never swept: the sweep
+     * shares the read leg's expiry rule exactly, so a live suppression stamp
+     * keeps answering at zero transport cost.
+     */
+    public function test_tombstone_sweep_never_drops_fresh_stamps(): void
+    {
+        $provider = $this->makeProvider([
+            'api.myanimelist.net' => new Response(404, [], '{"error":"not_found"}'),
+        ]);
+        $provider->setClockForTest(static fn(): float => 1000.0);
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $negProp = $ref->getProperty('negativeCache');
+        $negProp->setAccessible(true);
+
+        $seed = [];
+        for ($i = 0; $i < 32; $i++) {
+            $seed['seed-' . $i] = 1060.0; // fresh: expires 60 s ahead
+        }
+        $negProp->setValue($this->transportOf($provider), $seed);
+
+        $provider->httpGetJson('https://api.myanimelist.net/v2/anime/999999');
+
+        /** @var array<string, float> $negative */
+        $negative = $negProp->getValue($this->transportOf($provider));
+        $this->assertCount(33, $negative, '32 fresh seeds + the new tombstone');
+    }
+
+    /**
      * NSFW default-deny posture (M-MYANIMELIST-08): the plugin never sends the
      * `nsfw`/`nsfw_all` search parameters, so MAL's API-side default omits
      * adult entries from results. Pinned at the wire: the actual request URL

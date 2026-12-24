@@ -264,6 +264,16 @@ data). `mal_id` is always present on a match. A fully-resolved entry:
     'runtime_ticks' => 14400000000,            // Avg episode length in ticks (1s = 10,000,000)
     'studio'        => 'Sunrise',              // First studio name
     'adult_rating'  => 'pg-13',                // MAL classification: g / pg-13 / r-17 / rx — host-side gating input; key absent if `rating` was trimmed from `fields=`
+    // Canonical host-wire aliases (phlix-myanimelist-043): the names the
+    // server's FieldMappers::fromGeneric() reads, appended after the 17
+    // internal keys above — each mirrors a resolved source key and is
+    // absent exactly when that key is. Internal keys are never renamed.
+    'backdrop_url'  => 'https://cdn.myanimelist.net/images/anime/1904/120844.jpg', // Same value as `fanart_url`
+    'runtime'       => 24,                     // Avg episode length in MINUTES (host `runtime` unit); absent below one minute or when unknown
+    'official_rating' => 'pg-13',              // Same value as `adult_rating`
+    'imdb_rating'   => 8.75,                   // Same value as `rating` — the host's generic numeric-score slot; MAL mean is 0-10
+    'imdb_votes'    => 900000,                 // Same value as `vote_count`
+    'external_ids'  => ['mal_id' => '1'],      // Canonical external-id map (string values); `mal_id` is always present, so this map is too
 ]
 ```
 

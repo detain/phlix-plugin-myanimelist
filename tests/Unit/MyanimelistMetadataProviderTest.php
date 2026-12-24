@@ -1345,7 +1345,10 @@ final class MyanimelistMetadataProviderTest extends TestCase
         // 'fanart_url' is ABSENT, never present-null; history: the former
         // 16-key pin was rotated by M-MYANIMELIST-08 to append
         // 'adult_rating' after 'studio', surfaced from the details `rating`
-        // classification the fixture carries as 'r').
+        // classification the fixture carries as 'r'). S-mal-025 rotated the
+        // pin again: the canonical host-wire aliases (myanimelist-043) ride
+        // AFTER the 17 internal keys, each present exactly when its source
+        // key is — this fixture has no pictures, so backdrop_url stays off.
         $this->assertSame([
             'title',
             'original_name',
@@ -1363,8 +1366,14 @@ final class MyanimelistMetadataProviderTest extends TestCase
             'runtime_ticks',
             'studio',
             'adult_rating',
+            'runtime',
+            'official_rating',
+            'imdb_rating',
+            'imdb_votes',
+            'external_ids',
         ], array_keys($result));
         $this->assertArrayNotHasKey('fanart_url', $result);
+        $this->assertArrayNotHasKey('backdrop_url', $result);
 
         $this->assertSame('Cowboy Bebop', $result['title']);
         $this->assertSame('カウボーイビバップ', $result['original_name']);
@@ -1473,17 +1482,23 @@ final class MyanimelistMetadataProviderTest extends TestCase
         /** @var array<string, mixed> $result */
         $result = $this->invokePrivate($this->makeProvider(), 'mapToMetadataReturn', [$parsed]);
 
-        $this->assertSame(['title', 'original_name', 'mal_id', 'titles'], array_keys($result));
+        $this->assertSame(['title', 'original_name', 'mal_id', 'titles', 'external_ids'], array_keys($result));
         $this->assertSame('Only Title', $result['title']);
         $this->assertSame('Only Title', $result['original_name']);
         $this->assertSame(42, $result['mal_id']);
         $this->assertSame(['Only Title'], $result['titles']);
+        // S-mal-025: mal_id is always present, and so is its canonical
+        // external_ids alias — the host's FieldMappers reads that slot, and
+        // the string map is its required shape.
+        $this->assertSame(['mal_id' => '42'], $result['external_ids']);
 
         foreach (
             [
                 'overview', 'year', 'genres', 'rating', 'vote_count', 'poster_url',
                 'fanart_url', 'episodes', 'type', 'status', 'runtime_ticks', 'studio',
                 'adult_rating',
+                // S-mal-025 aliases: each is absent exactly when its source key is.
+                'backdrop_url', 'runtime', 'official_rating', 'imdb_rating', 'imdb_votes',
             ] as $key
         ) {
             $this->assertArrayNotHasKey($key, $result);
@@ -3837,5 +3852,117 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $this->assertArrayHasKey($keys[511], $cache);
         $this->assertArrayHasKey(md5('https://api.myanimelist.net/v2/anime/5000?fields=id'), $cache);
         $this->assertSame($keys[2], array_key_first($cache), 'usage order: seed-0 moved to the back, seed-2 now leads');
+    }
+
+    // -------------------------------------------------------------------------
+    // S-mal-025 (finding phlix-myanimelist-030): final-map memo — the triad
+    // re-entering for one id parses+maps at most once per lookup window
+    // -------------------------------------------------------------------------
+
+    /**
+     * The -030 acceptance: repeated detail lookups of one id walk
+     * parseAnimeResponse + mapToMetadataReturn ONCE. The counting probe
+     * answers every httpGetJson() with a fresh wire hit (it bypasses the
+     * transport cache entirely), so without the memo each call re-parses —
+     * three lookups would mean three parse legs. The memo short-circuits
+     * the details hop before transport: exactly one URL, and the second and
+     * third answers are the identical mapped array.
+     */
+    public function test_repeated_detail_lookups_parse_at_most_once_per_window(): void
+    {
+        $provider = $this->makeCountingProbeProvider();
+
+        $first = $provider->fetchAnimeMetadata(21);
+        $second = $provider->fetchAnimeMetadata(21);
+        $third = $provider->fetchAnimeMetadata(21);
+
+        $this->assertNotSame([], $first, 'the probe must answer the first lookup');
+        $this->assertSame($first, $second, 'the memo must return the same map');
+        $this->assertSame($first, $third);
+        $this->assertCount(
+            1,
+            $provider->transportUrls,
+            'three detail lookups of one id must cost ONE details hop (parse count <= 1)'
+        );
+    }
+
+    /**
+     * The memo keys by cacheKey (md5 details URL), not by call order: a
+     * different id is a different key and must still reach the wire, and
+     * interleaving must not cross-contaminate maps.
+     */
+    public function test_memo_is_keyed_per_id_not_per_last_lookup(): void
+    {
+        $provider = $this->makeCountingProbeProvider();
+
+        $bebop = $provider->fetchAnimeMetadata(21);
+        $other = $provider->fetchAnimeMetadata(22);
+        $bebopAgain = $provider->fetchAnimeMetadata(21);
+
+        $this->assertNotSame([], $bebop);
+        $this->assertNotSame([], $other);
+        $this->assertSame($bebop, $bebopAgain, 'the first id must still be memoized after an interleaved lookup');
+        $this->assertCount(
+            2,
+            $provider->transportUrls,
+            'distinct ids are distinct cacheKeys: two details hops, never one contaminated answer'
+        );
+    }
+
+    /**
+     * The memo ages against the SAME clock seam and the SAME TTL constant as
+     * the transport response cache: inside the window a lookup is free, and
+     * past CACHE_TTL_SEC the entry is dropped and the details hop runs
+     * again — the memo can never serve a map older than one TTL.
+     */
+    public function test_memo_expires_at_the_transport_ttl_on_the_shared_clock(): void
+    {
+        $provider = $this->makeCountingProbeProvider();
+
+        $now = 1_000.0;
+        $provider->setClockForTest(static function () use (&$now): float {
+            return $now;
+        });
+
+        $provider->fetchAnimeMetadata(21);
+        $this->assertCount(1, $provider->transportUrls);
+
+        // Inside the window: memo hit, zero new details hops.
+        $now += MyanimelistTransport::CACHE_TTL_SEC - 1.0;
+        $provider->fetchAnimeMetadata(21);
+        $this->assertCount(1, $provider->transportUrls, 'a memo inside the TTL must short-circuit the details hop');
+
+        // Past the window: the entry is stale and dropped, so the hop re-runs.
+        $now += 2.0;
+        $provider->fetchAnimeMetadata(21);
+        $this->assertCount(2, $provider->transportUrls, 'a lapsed memo must not keep suppressing detail lookups');
+    }
+
+    /**
+     * The disable purge covers the memo too (it is derived state over
+     * transport-cached bodies): after onDisable() + onEnable() — the same-
+     * instance re-enable MAL-11 models — the first lookup must reach the
+     * wire again, never resurface a map made under the previous enable.
+     */
+    public function test_on_disable_clears_the_map_memo(): void
+    {
+        $container = $this->createStub(ContainerInterface::class);
+        $container->method('has')->willReturn(false);
+
+        $provider = $this->makeCountingProbeProvider();
+        $provider->fetchAnimeMetadata(21);
+        $this->assertCount(1, $provider->transportUrls);
+
+        $provider->onDisable();
+
+        $memoProp = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'mapMemo');
+        $memoProp->setAccessible(true);
+        $this->assertSame([], $memoProp->getValue($provider), 'onDisable() must purge the memo alongside transport->dropState()');
+
+        $provider->onEnable($container);
+        $provider->transportUrls = [];
+
+        $this->assertNotSame([], $provider->fetchAnimeMetadata(21));
+        $this->assertCount(1, $provider->transportUrls, 'after a disable cycle the first lookup must re-map from a fresh details hop');
     }
 }

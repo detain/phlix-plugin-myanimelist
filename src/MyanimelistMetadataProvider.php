@@ -182,6 +182,45 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?MyanimelistMetadataProviderAdapter $adapter = null;
 
     /**
+     * Cap on {@see self::$mapMemo} entries (phlix-myanimelist-030, S-mal-025).
+     *
+     * Mirrors the transport's CACHE_MAX_ENTRIES law: a resident worker bound
+     * to a large library must not grow an unbounded second cache. Mapped
+     * arrays are far smaller than the raw bodies the transport retains, so
+     * the same bound is generous; FIFO eviction (oldest-inserted dropped
+     * past the cap, see {@see storeMapMemo()}) keeps it O(1) per write.
+     */
+    private const MAP_MEMO_MAX_ENTRIES = 512;
+
+    /**
+     * Final-map memo (phlix-myanimelist-030, S-mal-025): cacheKey =>
+     * [mapped metadata array, transport-clock reading at map time].
+     *
+     * The host triad can enter the details chain several times for one item
+     * (search's enrichment hop, getDetails, getImages — and a UI pass over a
+     * just-resolved item re-enters it again). The transport cache stops the
+     * NETWORK re-fetch but not the CPU re-walk: every entry re-parsed the
+     * cached body through parseAnimeResponse() and re-mapped it through
+     * mapToMetadataReturn(). This memo short-circuits the whole details hop
+     * on a hit, so one lookup parses+maps at most once.
+     *
+     * Keyed by md5(details URL) — byte-identical to the transport's own
+     * cacheKey law, so the two layers can never disagree about which body a
+     * memo entry stands for. Entries age against
+     * {@see MyanimelistTransport::CACHE_TTL_SEC} read through the SAME clock
+     * seam ({@see MyanimelistTransport::now()}) and are stamped at map time,
+     * so a memo entry always stands for a map of a body that was fresh when
+     * it was mapped; the transport's own read-time freshness law continues
+     * to own the wire TTL, and this memo never serves anything the map-time
+     * clock says is older than one TTL. Cleared wholesale by
+     * {@see onDisable()} alongside transport->dropState(), so nothing mapped
+     * under a rotated client_id survives a disable cycle.
+     *
+     * @var array<string, array{0: array<string, mixed>, 1: float}>
+     */
+    private array $mapMemo = [];
+
+    /**
      * Optional PSR-3 logger for debug output.
      */
     private ?LoggerInterface $logger = null;
@@ -527,6 +566,14 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
     /**
      * Internal metadata shape for one canonical MAL id (empty on miss).
+     *
+     * The details hop behind this call is memoized by cacheKey
+     * (phlix-myanimelist-030, S-mal-025): a triad that re-enters for the
+     * same id inside the TTL window — search's enrichment hop, getDetails,
+     * getImages, or a host pass over a just-resolved item — gets the
+     * already-mapped array back without re-parsing or re-mapping the cached
+     * body. See {@see self::$mapMemo} for the freshness law.
+     *
      * @param int $malId MAL anime ID.
      * @return array<string, mixed> Mapped metadata array — resolved keys
      */
@@ -540,21 +587,36 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             return [];
         }
 
+        $cacheKey = $this->detailsCacheKey($malId);
+
+        $memo = $this->readMapMemo($cacheKey);
+        if ($memo !== null) {
+            return $memo;
+        }
+
         $anime = $this->fetchAnimeDetails($malId);
         if ($anime === null) {
             return [];
         }
 
-        return $this->mapToMetadataReturn($anime);
+        $mapped = $this->mapToMetadataReturn($anime);
+        $this->storeMapMemo($cacheKey, $mapped);
+
+        return $mapped;
     }
     /**
      * Disables the provider and drops all per-connection state through the
      * transport (caches, in-flight joins, and the pooled HTTP client); see
      * phlix-myanimelist-023/-005/-050/-027 for the why behind the drop.
+     *
+     * The final-map memo (phlix-myanimelist-030) is dropped here too: it is
+     * derived state over transport-cached bodies, and a purge that stopped
+     * at the transport would leave maps of pre-rotation bodies readable.
      */
     public function onDisable(): void
     {
         $this->disabled = true;
+        $this->mapMemo = [];
         $this->transport->dropState();
     }
 
@@ -873,14 +935,89 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     private function fetchAnimeDetails(int $malId): ?array
     {
-        $url = self::API_BASE . '/anime/' . $malId . '?fields=' . MyanimelistMapper::DETAIL_FIELDS;
-
-        $response = $this->httpGetJson($url);
+        $response = $this->httpGetJson($this->detailsUrl($malId));
         if ($response === null) {
             return null;
         }
 
         return $this->parseAnimeResponse($response);
+    }
+    /**
+     * The details endpoint URL for one canonical MAL id — the single place
+     * the URL is composed, so the memo key below can never address a
+     * different request than the one actually issued.
+     *
+     * @param int $malId MAL anime ID (positive; callers door-guard).
+     *
+     * @return non-empty-string
+     */
+    private function detailsUrl(int $malId): string
+    {
+        return self::API_BASE . '/anime/' . $malId . '?fields=' . MyanimelistMapper::DETAIL_FIELDS;
+    }
+    /**
+     * The memo/cache key for one details request: md5 of the URL, the exact
+     * key law {@see MyanimelistTransport::httpGetJson()} uses for its own
+     * response cache (phlix-myanimelist-030).
+     *
+     * @param int $malId MAL anime ID (positive; callers door-guard).
+     *
+     * @return non-empty-string
+     */
+    private function detailsCacheKey(int $malId): string
+    {
+        return md5($this->detailsUrl($malId));
+    }
+    /**
+     * Fresh memo hit for a cacheKey, or null on miss/expiry.
+     *
+     * Ages against {@see MyanimelistTransport::CACHE_TTL_SEC} read through
+     * the transport's clock seam, so the same fake clock that drives every
+     * other TTL in tests drives this one, and an expired entry is dropped
+     * on read (never served stale, never resurrected).
+     *
+     * @param string $cacheKey md5 details URL (see {@see detailsCacheKey()}).
+     *
+     * @return array<string, mixed>|null The mapped array, or null when absent/expired.
+     */
+    private function readMapMemo(string $cacheKey): ?array
+    {
+        if (!isset($this->mapMemo[$cacheKey])) {
+            return null;
+        }
+
+        [$mapped, $storedAt] = $this->mapMemo[$cacheKey];
+        if ($this->transport->now() - $storedAt >= MyanimelistTransport::CACHE_TTL_SEC) {
+            unset($this->mapMemo[$cacheKey]);
+
+            return null;
+        }
+
+        return $mapped;
+    }
+    /**
+     * Record the final map for a cacheKey, capped at
+     * {@see MAP_MEMO_MAX_ENTRIES} with oldest-inserted eviction — the same
+     * bound law as the transport response cache (phlix-myanimelist-030).
+     *
+     * @param string               $cacheKey md5 details URL.
+     * @param array<string, mixed> $mapped   Result of mapToMetadataReturn().
+     */
+    private function storeMapMemo(string $cacheKey, array $mapped): void
+    {
+        $this->mapMemo[$cacheKey] = [$mapped, $this->transport->now()];
+
+        // Cap the memo (same bound law as the transport cache): PHP arrays
+        // preserve insertion order, so the first key is the oldest entry —
+        // unlike the transport, a memo READ deliberately does not re-insert
+        // the hit (the map is tiny and the re-hash costs more than the
+        // ordering buys), so this is FIFO over map time, not LRU.
+        if (count($this->mapMemo) > self::MAP_MEMO_MAX_ENTRIES) {
+            $oldest = array_key_first($this->mapMemo);
+            if ($oldest !== null) {
+                unset($this->mapMemo[$oldest]);
+            }
+        }
     }
     /**
      * Canonicalise a candidate MAL anime ID to a positive int, or null.

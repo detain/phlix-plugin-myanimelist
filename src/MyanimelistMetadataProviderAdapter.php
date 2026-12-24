@@ -228,6 +228,16 @@ final class MyanimelistMetadataProviderAdapter implements MetadataProviderInterf
     /**
      * Ranked candidates in host row shape, head row enriched.
      *
+     * SEAM STATUS (phlix-myanimelist-048, S-mal-025): this multi-candidate
+     * seam has NO host consumer yet. The server's only plugin-search reader
+     * (`PluginSourceConsultation`) consumes the top-1 shape, and the one
+     * surface that could persist a chosen runner-up — manual match overrides
+     * — cannot name `myanimelist` at all today (its provider column is a
+     * fixed ENUM). The seam ships forward-looking for a host match-picker
+     * UI, exactly like the AniDB precedent; it is opt-in per call, so the
+     * absent consumer costs nothing. Server-side ENUM/consultation gaps are
+     * tracked separately (S-mal-028) and are NOT this plugin's to close.
+     *
      * The head pays the details hop exactly like the default path (same two
      * hops, no extra wire cost); runner-up rows carry MAL's own advertised
      * title plus the scorer's `score`, so a host UI can weigh the choice

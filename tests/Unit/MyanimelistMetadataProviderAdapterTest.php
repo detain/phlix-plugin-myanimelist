@@ -769,17 +769,22 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         $adapter = new MyanimelistMetadataProviderAdapter($provider);
         $result = $adapter->getDetails('123');
 
-        $this->assertSame(['title', 'original_name', 'mal_id', 'titles'], array_keys($result));
+        $this->assertSame(['title', 'original_name', 'mal_id', 'titles', 'external_ids'], array_keys($result));
         $this->assertSame('Only Title', $result['title']);
         $this->assertSame('Only Title', $result['original_name']);
         $this->assertSame(123, $result['mal_id']);
         $this->assertSame(['Only Title'], $result['titles']);
+        // S-mal-025: mal_id always resolves, so its canonical external_ids
+        // alias always resolves with it (string map per FieldMappers::stringMap).
+        $this->assertSame(['mal_id' => '123'], $result['external_ids']);
 
         foreach (
             [
                 'overview', 'year', 'genres', 'rating', 'vote_count', 'poster_url',
                 'fanart_url', 'episodes', 'type', 'status', 'runtime_ticks', 'studio',
                 'adult_rating',
+                // S-mal-025 aliases — absent with their sources.
+                'backdrop_url', 'runtime', 'official_rating', 'imdb_rating', 'imdb_votes',
             ] as $key
         ) {
             $this->assertArrayNotHasKey($key, $result);

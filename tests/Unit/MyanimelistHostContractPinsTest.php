@@ -35,11 +35,14 @@ use PHPUnit\Framework\TestCase;
 final class MyanimelistHostContractPinsTest extends TestCase
 {
     /**
-     * The 17 keys the README 'Data Returned' section documents for a
+     * The 23 keys the README 'Data Returned' section documents for a
      * fully-resolved detail map, in the order mapToMetadataReturn() emits
      * them (README.md "A fully-resolved entry"). This list IS the
      * host-facing contract: a consumer reading the README expects exactly
-     * these keys when every value resolves.
+     * these keys when every value resolves. The 17 internal keys come
+     * first; the 6 canonical host-wire aliases (phlix-myanimelist-043,
+     * S-mal-025) ride after them, each present exactly when its internal
+     * source key is.
      *
      * @var list<string>
      */
@@ -61,6 +64,12 @@ final class MyanimelistHostContractPinsTest extends TestCase
         'runtime_ticks',
         'studio',
         'adult_rating',
+        'backdrop_url',
+        'runtime',
+        'official_rating',
+        'imdb_rating',
+        'imdb_votes',
+        'external_ids',
     ];
 
     /**

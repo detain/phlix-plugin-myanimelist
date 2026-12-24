@@ -117,8 +117,13 @@ final class MyanimelistTransport
      * The provider lives in long-lived resident workers; without a TTL a URL
      * fetched once would be served from cache forever, silently defeating the
      * server's `metadata.cache_ttl_hours` policy.
+     *
+     * Public since S-mal-025: the provider's final-map memo
+     * ({@see MyanimelistMetadataProvider::readMapMemo()}) ages against this
+     * exact constant so the memo can never outlive the freshness law of the
+     * body it was mapped from — one TTL, one clock, two cache layers.
      */
-    private const CACHE_TTL_SEC = 3600.0;
+    public const CACHE_TTL_SEC = 3600.0;
 
     /**
      * Maximum number of entries kept in the in-memory response cache.
@@ -579,6 +584,19 @@ final class MyanimelistTransport
     public function setClockForTest(\Closure $clock): void
     {
         $this->clock = $clock;
+    }
+
+    /**
+     * The current reading of the transport's (possibly faked) monotonic clock.
+     *
+     * Exposed so the provider's final-map memo (phlix-myanimelist-030,
+     * S-mal-025) ages against the SAME clock as the response cache it sits
+     * above — one fake-clock seam governs both TTLs, and a memo can never
+     * outlive the freshness law of the body it was mapped from.
+     */
+    public function now(): float
+    {
+        return ($this->clock)();
     }
 
     /**

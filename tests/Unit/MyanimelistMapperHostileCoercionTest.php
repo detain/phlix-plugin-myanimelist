@@ -78,6 +78,9 @@ final class MyanimelistMapperHostileCoercionTest extends TestCase
 
         $mapped = $this->mapper->mapToMetadataReturn($parsed);
         $this->assertArrayNotHasKey('rating', $mapped);
+        // The canonical host-wire alias (S-mal-025) obeys the same law as its
+        // source key: a refused mean never rides out as imdb_rating either.
+        $this->assertArrayNotHasKey('imdb_rating', $mapped);
         // Belt: the whole mapped shape is json-encodable.
         $this->assertIsString(json_encode($mapped));
     }
@@ -310,7 +313,12 @@ final class MyanimelistMapperHostileCoercionTest extends TestCase
         $this->assertIsArray($parsed);
 
         $mapped = $this->mapper->mapToMetadataReturn($parsed);
-        foreach (['rating', 'vote_count', 'episodes', 'year', 'runtime_ticks'] as $key) {
+        // S-mal-025: the canonical aliases are gated by the same refusals as
+        // their source keys — runtime/imdb_rating/imdb_votes drop with
+        // runtime_ticks/rating/vote_count, and the fixture carries no
+        // pictures or rating classification, so backdrop_url/official_rating
+        // stay absent too.
+        foreach (['rating', 'vote_count', 'episodes', 'year', 'runtime_ticks', 'runtime', 'imdb_rating', 'imdb_votes', 'backdrop_url', 'official_rating'] as $key) {
             $this->assertArrayNotHasKey($key, $mapped);
         }
 

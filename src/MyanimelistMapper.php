@@ -47,6 +47,12 @@ final class MyanimelistMapper
      */
     private const TICKS_PER_SECOND = 10_000_000;
 
+    /**
+     * Seconds per minute — the unit of the canonical host `runtime` slot
+     * (phlix-myanimelist-043, S-mal-025).
+     */
+    private const SECONDS_PER_MINUTE = 60;
+
     // -------------------------------------------------------------------------
     // Hostile-input bounds (phlix-myanimelist-012/-021, S-mal-010)
     // -------------------------------------------------------------------------
@@ -559,12 +565,23 @@ final class MyanimelistMapper
      * 17-fixed-key shape: the filter below drops a key exactly when its value
      * would have been null, '' or [], so every present key is byte-identical.
      *
+     * Since phlix-myanimelist-043 (S-mal-025) the map additionally carries
+     * canonical host-wire ALIASES appended after the 17 internal keys —
+     * `backdrop_url`, `runtime` (minutes), `official_rating`, `imdb_rating`,
+     * `imdb_votes`, `external_ids['mal_id']` — the names
+     * `phlix-server src/Media/Metadata/Resolution/FieldMappers.php::fromGeneric()`
+     * actually reads. The internal keys are untouched (write-compat for every
+     * existing consumer); each alias is emitted from the same resolved value
+     * as its source key, so the absent-never-present-null law applies to it
+     * identically: no source, no alias key.
+     *
      * @param array<string, mixed> $anime Parsed from parseAnimeResponse().
      *     Every key read below is set by that boundary (PG-058), so values
      *     are trusted as-is — no post-condition coalescing.
      *
      * @return array<string, mixed> Mapped metadata; unresolved fields absent.
-     *     `mal_id` is always present (parseAnimeResponse gates it positive).
+     *     `mal_id` is always present (parseAnimeResponse gates it positive),
+     *     and with it its canonical `external_ids['mal_id']` alias.
      */
     public function mapToMetadataReturn(array $anime): array
     {
@@ -604,6 +621,33 @@ final class MyanimelistMapper
             'runtime_ticks' => $this->mapRuntimeTicks($anime['episode_length']),
             'studio'        => $anime['studio'],
             'adult_rating'  => $anime['adult_rating'],
+            // Canonical host-wire aliases (phlix-myanimelist-043, S-mal-025):
+            // the names FieldMappers::fromGeneric() reads, appended AFTER the
+            // 17 internal keys, which keep their exact order and values.
+            // Each alias mirrors a resolved source key; the shared filter
+            // below drops it whenever the source is unresolved, so the
+            // absent-never-present-null law holds for the aliases too.
+            'backdrop_url'  => $anime['fanart_url'],
+            // `runtime` is int MINUTES on the host wire (FieldMappers:264),
+            // not the plugin's tick unit; a sub-minute duration would round
+            // to a present 0, which reads as "zero runtime" rather than
+            // unknown, so it stays absent like every other unresolved value.
+            'runtime'       => is_int($anime['episode_length']) && $anime['episode_length'] >= self::SECONDS_PER_MINUTE
+                ? intdiv($anime['episode_length'], self::SECONDS_PER_MINUTE)
+                : null,
+            'official_rating' => $anime['adult_rating'],
+            // imdb_rating/imdb_votes are the host's generic numeric score
+            // slots (FieldMappers:266-267); MAL's mean/vote-count ride them
+            // so the numbers land on the item instead of being write-only.
+            'imdb_rating'   => $anime['rating'],
+            'imdb_votes'    => $anime['vote_count'],
+            // external_ids must be a string map for the host's
+            // FieldMappers::stringMap() — hence the (string) cast on the
+            // canonical int id. parseAnimeResponse() gates 'id' to a positive
+            // int, but a direct seam caller could hand this map anything, so
+            // the alias follows the same absent-on-junk law as the rest:
+            // an int id mints the map, anything else leaves it unresolved.
+            'external_ids'  => is_int($anime['id']) ? ['mal_id' => (string) $anime['id']] : null,
         ];
 
         // Absent, never present-null: drop unresolved keys (null), false-empty

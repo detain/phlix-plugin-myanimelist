@@ -4251,4 +4251,209 @@ final class MyanimelistTransportTest extends TestCase
         $this->assertFalse($transport->awaitFlight($key));
         $this->assertSame($base + 16.0, $counters->now, 'the joiner bound follows the current retryAfterUntil horizon exactly');
     }
+
+    // -------------------------------------------------------------------------
+    // myanimelist-024 (S-mal-015): cross-worker limiter posture — the shared
+    // token bucket wired into enforceRateLimit().
+    // -------------------------------------------------------------------------
+
+    /**
+     * Scratch ledger pointed at a private file (never the machine-wide
+     * venue default; the suite bootstrap pins that to `off` anyway).
+     */
+    private function makeScratchLedger(): \Phlix\Myanimelist\MyanimelistRateLedger
+    {
+        $path = sys_get_temp_dir() . '/mal-rate-suite-' . bin2hex(random_bytes(6)) . '.json';
+
+        return new \Phlix\Myanimelist\MyanimelistRateLedger($path);
+    }
+
+    /**
+     * A driver whose transport shares $ledger and times everything on a
+     * FROZEN fake clock at $now — one "resident worker" of the simulated
+     * fleet. Sleeps are recorded, never run.
+     *
+     * @param list<float> $sleeps
+     */
+    private function makeFleetWorker(\Phlix\Myanimelist\MyanimelistRateLedger $ledger, float $now, array &$sleeps): MyanimelistMetadataProvider
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+        $provider->setClockForTest(static fn (): float => $now);
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+        });
+        $this->transportOf($provider)->setRateLedgerForTest($ledger);
+
+        return $provider;
+    }
+
+    /**
+     * THE finding's fix: three workers that wake at the SAME instant against
+     * one shared bucket are awarded slots stacked one interval APART —
+     * de-synchronized reservation windows, never a synchronized 3-deep
+     * burst (the estate-default pool is ~14 deep; the mechanism is the same
+     * whatever N). PRE-FIX this is red by design: every worker's private
+     * ledger licensed its own now, so all three were awarded slot 1000.0 and
+     * all three slept 0.
+     */
+    public function test_fleet_wake_stacks_reservation_windows_one_interval_apart(): void
+    {
+        $ledger = $this->makeScratchLedger();
+
+        $sleepsA = $sleepsB = $sleepsC = [];
+        $workerA = $this->makeFleetWorker($ledger, 1000.0, $sleepsA);
+        $workerB = $this->makeFleetWorker($ledger, 1000.0, $sleepsB);
+        $workerC = $this->makeFleetWorker($ledger, 1000.0, $sleepsC);
+
+        $this->assertTrue($this->transportOf($workerA)->enforceRateLimit());
+        $this->assertTrue($this->transportOf($workerB)->enforceRateLimit());
+        $this->assertTrue($this->transportOf($workerC)->enforceRateLimit());
+
+        $this->assertSame([], $sleepsA, 'the first awake worker pays only its own instant');
+        $this->assertSame([1.0], $sleepsB, 'the second worker is awarded one interval later, across the process boundary');
+        $this->assertSame([2.0], $sleepsC, 'the third worker queues two intervals behind the wake instant');
+
+        // Each worker's LOCAL ledger now carries its shared award, so the
+        // per-process law and the fleet law agree on the next-permitted
+        // instant (a later same-worker lookup never re-asks the file for
+        // pacing the worker already owes).
+        $this->assertSame(1000.0, $this->lastRequestTimestampOf($workerA));
+        $this->assertSame(1001.0, $this->lastRequestTimestampOf($workerB));
+        $this->assertSame(1002.0, $this->lastRequestTimestampOf($workerC));
+
+        @unlink($ledger->statePath());
+    }
+
+    /**
+     * A fleet floor further out than this caller's envelope takes the same
+     * honest answer as Arm 1: defer, log the diagnosis NAMING the fleet
+     * floor, consume nothing — neither the local ledger nor the shared file
+     * may advance for a request that never happens.
+     */
+    public function test_a_fleet_refusal_defers_without_billing_either_ledger(): void
+    {
+        $ledger = $this->makeScratchLedger();
+
+        // Another worker already owns the fleet floor until 1031.
+        $foreignSleeps = [];
+        $other = $this->makeFleetWorker($ledger, 1000.0, $foreignSleeps);
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $last = $ref->getProperty('lastRequestTimestamp');
+        $last->setAccessible(true);
+        $last->setValue($this->transportOf($other), 1030.0);
+        $this->assertTrue($this->transportOf($other)->enforceRateLimit());
+        $this->assertSame([31.0], $foreignSleeps, 'the other worker parks to its own local floor');
+        // Its award: slot 1031, fleet floor now 1032.
+
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+        $logger = new class extends \Psr\Log\AbstractLogger {
+            /** @var list<string> */
+            public array $debugs = [];
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                if ((string) $level === 'debug') {
+                    $this->debugs[] = (string) $message;
+                }
+            }
+        };
+        $provider->setLogger($logger);
+        $provider->setClockForTest(static fn (): float => 1000.0);
+        $provider->setTimerSleepForTest(static function (float $seconds): void {
+        });
+        $this->transportOf($provider)->setRateLedgerForTest($ledger);
+
+        $this->assertFalse(
+            $this->transportOf($provider)->enforceRateLimit(11.0),
+            'a fleet floor 32 s out does not fit an 11 s envelope'
+        );
+        $this->assertSame(
+            0.0,
+            $this->lastRequestTimestampOf($provider),
+            'the refused caller must never publish to its own local ledger — it never issues, and the early return precedes the publication'
+        );
+        $this->assertNotEmpty($logger->debugs);
+        $this->assertStringContainsString('MAL lookup deferred by back-off', $logger->debugs[0]);
+        $this->assertStringContainsString('shared fleet floor at 1,032.000s', $logger->debugs[0], 'the refusal names the machine-wide term that owed the wait');
+
+        @unlink($ledger->statePath());
+    }
+
+    /**
+     * The sleep-failure refusal (S-mal-013 arm 3) must hand back the SHARED
+     * award too: a worker that degrades to refusal never issues, and with N
+     * workers retrying, an unreleased award would compound pacing against
+     * the whole machine, not just the failing process.
+     */
+    public function test_the_degradation_refusal_releases_its_shared_award(): void
+    {
+        $ledger = $this->makeScratchLedger();
+        $path = $ledger->statePath();
+
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+        $provider->setClockForTest(static fn (): float => 1000.0);
+        $provider->setTimerSleepForTest(static function (float $seconds): void {
+            throw new \RuntimeException('timer dead');
+        });
+        $this->transportOf($provider)->setRateLedgerForTest($ledger);
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $last = $ref->getProperty('lastRequestTimestamp');
+        $last->setAccessible(true);
+        $last->setValue($this->transportOf($provider), 1005.0);
+
+        $this->assertTrue($this->transportOf($provider)->enforceRateLimit(), 'throw 1: contained');
+        $this->assertTrue($this->transportOf($provider)->enforceRateLimit(), 'throw 2: under the cap');
+        $this->assertFalse($this->transportOf($provider)->enforceRateLimit(), 'throw 3: refuses');
+
+        // Awards so far stacked the floor to 1009; the refusal hands its own
+        // award back to 1008 (the prior floor) — guarded, exact.
+        /** @var array{floorUs: int} $state */
+        $state = json_decode((string) file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertSame(1008000000, $state['floorUs'], 'the refused lookup must not leave an unspent interval billed against every worker on the machine');
+        $this->assertSame(1007.0, $this->lastRequestTimestampOf($provider), 'and the local release stands beside it');
+
+        @unlink($path);
+    }
+
+    /**
+     * Degradation law: an untransactable state file falls back to the
+     * per-process floor — the pre-024 posture — with ONE warning naming the
+     * path, never unpaced issuing and never a throw.
+     */
+    public function test_an_unavailable_ledger_degrades_to_per_process_pacing_with_one_warning(): void
+    {
+        $ledger = new \Phlix\Myanimelist\MyanimelistRateLedger(
+            sys_get_temp_dir() . '/mal-rate-no-such-dir-' . bin2hex(random_bytes(6)) . '/state.json'
+        );
+
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+        $logger = new class extends \Psr\Log\AbstractLogger {
+            /** @var list<string> */
+            public array $warnings = [];
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                if ((string) $level === 'warning') {
+                    $this->warnings[] = (string) $message;
+                }
+            }
+        };
+        $provider->setLogger($logger);
+        $provider->setClockForTest(static fn (): float => 1000.0);
+        $sleeps = [];
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+        });
+        $this->transportOf($provider)->setRateLedgerForTest($ledger);
+
+        $this->assertTrue($this->transportOf($provider)->enforceRateLimit(), 'unavailable must not fail the lookup');
+        $this->assertSame(1000.0, $this->lastRequestTimestampOf($provider), 'the per-process floor carries the pacing');
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('degraded to per-process pacing', $logger->warnings[0]);
+        $this->assertStringContainsString($ledger->statePath(), $logger->warnings[0], 'the path is the diagnosis and must be named');
+
+        $this->assertTrue($this->transportOf($provider)->enforceRateLimit());
+        $this->assertCount(1, $logger->warnings, 'warn-once: a permanently dead file must not add a line per lookup');
+    }
 }

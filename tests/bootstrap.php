@@ -28,6 +28,31 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+/**
+ * Suite-scoped decline of the machine-wide pacing file (myanimelist-024,
+ * S-mal-015).
+ *
+ * MyanimelistTransport wires a shared flock bucket resolved from the venue,
+ * whose production default is the ONE temp-dir file every resident worker on
+ * this machine contends for. Left at that default here, any test that drives
+ * a real limiter leg would stack slots against the fleet's own pacing, and —
+ * worse — against every OTHER test in the run: the suite's limiter pins drive
+ * fake clocks whose stamps are comparable only inside one test (one pins
+ * 1_000.0, another 1_760_000_000.5), so a file shared across the run makes
+ * those assertions order-coupled and host-coupled, exactly the failure mode
+ * phlix-plugin-musicbrainz's bootstrap documents for its own ledger.
+ *
+ * `off` is the documented opt-out the venue resolver already understands, so
+ * the suite keeps the pre-024 per-process posture and the production posture
+ * (unset env → machine-wide file) is untouched. The cross-worker tests name
+ * their own scratch file through setRateLedgerForTest() instead.
+ */
+putenv(
+    \Phlix\Myanimelist\MyanimelistRateLedger::RATE_STATE_PATH_ENV
+    . '='
+    . \Phlix\Myanimelist\MyanimelistRateLedger::RATE_STATE_OFF
+);
+
 if (!interface_exists(\Phlix\Media\Metadata\MetadataProviderInterface::class, false)) {
     require __DIR__ . '/Stub/MetadataProviderInterface.php';
 }

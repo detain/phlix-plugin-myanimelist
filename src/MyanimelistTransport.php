@@ -136,12 +136,26 @@ final class MyanimelistTransport
     /**
      * Minimum interval between API requests in seconds (rate protection).
      *
-     * MAL suggests approximately one request per second. The enforcing
-     * state ($lastRequestTimestamp / $retryAfterUntil) is process-local,
-     * so this spaces each resident worker's OWN requests: a pool of N resident
-     * workers presents roughly N/s aggregate against MAL (worker count is
-     * config-dependent; the estate-default server pool runs ~14 workers),
-     * not 1/s fleet-wide.
+     * MAL suggests approximately one request per second. The enforcing floor
+     * is MACHINE-WIDE since myanimelist-024: every reservation transacts one
+     * shared token-bucket file ({@see MyanimelistRateLedger}, flock-guarded,
+     * venue-resolved) inside {@see enforceRateLimit()}, so a fleet of N
+     * resident workers that wakes at one instant is awarded slots stacked this
+     * interval apart — ≈1/s aggregate — instead of each worker's private
+     * ledger licensing its own 1/s and presenting the synchronized ~14-deep
+     * burst (worker count is config-dependent; the estate-default server pool
+     * runs ~14 workers) that the old process-local posture allowed.
+     *
+     * Honest residuals of the achieved aggregate:
+     * - Degradation: when the state file cannot be opened, locked, read or
+     *   written, the limiter falls back to the per-process floor — roughly
+     *   N/s aggregate, one logged warning naming the path — never to unpaced
+     *   issuing.
+     * - Scope: the `Retry-After` window ($retryAfterUntil) stays
+     *   process-local. A 429/503 parks only the worker that read the header;
+     *   the shared bucket caps the fleet's RATE but deliberately does not
+     *   broadcast one worker's server-named WINDOW (the law on
+     *   {@see MyanimelistRateLedger} states why).
      */
     public const RATE_LIMIT_INTERVAL_SEC = 1.0;
 
@@ -607,6 +621,32 @@ final class MyanimelistTransport
      */
     private ?Client $httpClient = null;
 
+    /**
+     * Cross-process pacing bucket (myanimelist-024, S-mal-015): the one
+     * machine-wide term of the limiter — the next-permitted-instant floor —
+     * transacted under flock by {@see enforceRateLimit()}. Resolved from the
+     * venue at construction via {@see MyanimelistRateLedger::defaultFromVenue()}:
+     * the machine-wide temp-dir file in production, null when the venue
+     * declines it (`PHLIX_MAL_RATE_STATE=off` — the unit-test posture, so no
+     * test process ever stacks slots against the file the resident fleet is
+     * pacing against, and every fake-clock pin stays order-independent).
+     *
+     * Deliberately NOT cleared by {@see dropState()} and never
+     * generation-sealed: the ledger is machine-wide pacing, not per-enable
+     * state — a disable/re-enable in one worker must not hand every other
+     * worker back the interval it is still owed.
+     */
+    private ?MyanimelistRateLedger $rateLedger;
+
+    /**
+     * Whether the shared-ledger degradation warning has been emitted — once
+     * per transport instance, naming the path the fleet failed to share.
+     * A log-rate throttle like {@see self::$credentialWarnedUntil}: survives
+     * dropState(), because a file that stays unopenable must not re-warn on
+     * every single lookup.
+     */
+    private bool $rateLedgerDegradeWarned = false;
+
 
     /**
      * @param string   $clientId     The pre-validated, unmodified Client-ID.
@@ -640,6 +680,11 @@ final class MyanimelistTransport
         };
         $this->coroutineHooksProbe = static fn (): bool => self::detectCoroutineHooks();
         $this->coroutineContextProbe = static fn (): bool => self::detectNativeCoroutine();
+        // myanimelist-024: the machine-wide pacing floor, resolved from the
+        // venue (law on {@see self::$rateLedger}). null here — the `off`
+        // venue — leaves the limiter exactly as process-local as it was
+        // before this class existed.
+        $this->rateLedger = MyanimelistRateLedger::defaultFromVenue();
     }
 
     /**
@@ -785,6 +830,23 @@ final class MyanimelistTransport
     public function setWaitTickForTest(\Closure $waitTick): void
     {
         $this->waitTick = $waitTick;
+    }
+
+    /**
+     * Visible test seam for the cross-process pacing ledger (myanimelist-024)
+     * — NOT plugin API.
+     *
+     * Lets tests point two transports at one scratch file (the de-synchronised
+     * reservation-window proof) or at a path that cannot be opened (the
+     * degradation-to-per-process proof) without touching the machine-wide
+     * temp-dir state the venue default names. Null declines the shared leg
+     * outright, which is what the `off` venue resolves to in production too.
+     *
+     * @internal — no production consumer may bind on it.
+     */
+    public function setRateLedgerForTest(?MyanimelistRateLedger $ledger): void
+    {
+        $this->rateLedger = $ledger;
     }
 
     /**
@@ -2068,6 +2130,22 @@ final class MyanimelistTransport
      * debt without bound, locking the pipeline out far past the window the
      * server named: the 017 stall turned traffic-scaled.
      *
+     * Cross-worker posture (myanimelist-024, S-mal-015): the reservation is
+     * asked of the machine-wide bucket FIRST when a
+     * {@see self::$rateLedger} is wired, so N workers waking at one instant
+     * are awarded slots stacked {@see RATE_LIMIT_INTERVAL_SEC} apart instead
+     * of each licensing its own 1/s — the synchronized ~14-deep burst the
+     * purely process-local ledger used to present. A fleet refusal (the
+     * shared floor outlasts this caller's envelope) takes the same Arm-1
+     * answer as a local one, and every defer arm undoes its own shared award
+     * under the same guarded law as {@see releaseOwnReservation()}. The
+     * `Retry-After` window deliberately stays process-local, so a wake that
+     * re-anchors to a newer local deadline can leave the shared floor behind
+     * it: that costs the fleet nothing in rate (one interval is still billed
+     * per award) — only this worker issues later than the bucket says. When
+     * the file cannot be transacted the limiter degrades to the per-process
+     * floor with one warning naming the path, never to unpaced issuing.
+     *
      * @param ?float $maxParkSec Inline-park budget in seconds; null (the
      *     reflection-pinned seam default) parks without a budget cap.
      *
@@ -2093,7 +2171,43 @@ final class MyanimelistTransport
         // other caller is already queueing behind.
         $observedDeadline = $this->retryAfterUntil;
         $prev = $this->lastRequestTimestamp;
-        $next = max(($this->clock)(), $prev + self::RATE_LIMIT_INTERVAL_SEC, $observedDeadline);
+        $now = ($this->clock)();
+        $localNext = max($now, $prev + self::RATE_LIMIT_INTERVAL_SEC, $observedDeadline);
+
+        // myanimelist-024: the inter-request floor is the term that must be
+        // machine-wide, so it is asked of the shared bucket before the
+        // process-local one is credited. The local floor is handed in as a
+        // term, so a shared award can never pace LESS than this worker's own
+        // ledger would have — the fleet floor is added to the per-process
+        // law, never substituted for it.
+        $sharedAward = null;
+        $next = $localNext;
+        if ($this->rateLedger !== null) {
+            $outcome = $this->rateLedger->reserve($now, $localNext, self::RATE_LIMIT_INTERVAL_SEC, $maxParkSec);
+            if ($outcome['status'] === 'reserved') {
+                $next = $outcome['slotSec'];
+                $sharedAward = ['written' => $outcome['writtenFloorSec'], 'prior' => $outcome['priorFloorSec']];
+            } elseif ($outcome['status'] === 'refused' && $maxParkSec !== null) {
+                // The fleet floor lies further out than this caller's
+                // envelope. Same honest answer as Arm 1 — defer at once,
+                // without touching either ledger: the refusal consumed
+                // nothing, and the pacing billed by requests that DID run is
+                // untouched. (The ledger's refusal arm requires a cap, so
+                // the guard is the contract made visible to static analysis;
+                // a cap-less refusal — impossible today — would fall through
+                // to the per-process floor, never to unpaced issuing.)
+                $this->log()?->debug($this->deferralDiagnostic($outcome['waitSec'], $maxParkSec, $outcome['slotSec']));
+
+                return false;
+            } elseif ($outcome['status'] === 'refused') {
+                // Contract edge: refused without a cap. Do not issue on the
+                // shared award — pace per-process instead.
+                $this->log()?->debug('MAL rate limiter: shared bucket refused without a park cap; pacing per-process');
+            } else {
+                // 'unavailable': degrade to the per-process floor below.
+                $this->warnRateLedgerUnavailable();
+            }
+        }
         $this->lastRequestTimestamp = $next;
 
         // Arms 1 + 2: bounded park with wake re-check. Each round re-reads
@@ -2116,21 +2230,13 @@ final class MyanimelistTransport
             // deliberately NOT cleared: this caller never waited it out.
             if ($maxParkSec !== null && $budgetSpent + $wait > $maxParkSec) {
                 $this->releaseOwnReservation($prev, $next);
+                $this->releaseSharedAward($sharedAward, null);
                 // Name the diagnosis honestly: the owed wait is
                 // max(now, last+1, deadline), so plain inter-request queue
                 // depth trips this arm with no back-off in force — the
                 // message must not blame a "recorded window" for it
                 // (S-mal-013 r1).
-                $now = ($this->clock)();
-                $liveDeadline = $this->retryAfterUntil;
-                $this->log()?->debug(
-                    'MAL lookup deferred by back-off: owed pacing ' . \number_format($wait, 3) . 's exceeds the '
-                    . \number_format($maxParkSec, 3) . 's request deadline envelope ('
-                    . ($liveDeadline > $now
-                        ? 'Retry-After window open for a further ' . \number_format($liveDeadline - $now, 3) . 's'
-                        : 'no recorded Retry-After window in force')
-                    . ')'
-                );
+                $this->log()?->debug($this->deferralDiagnostic($wait, $maxParkSec, null));
 
                 return false;
             }
@@ -2156,6 +2262,10 @@ final class MyanimelistTransport
                     // pacing for a request that never happens). The
                     // recorded deadline still gates whoever comes next.
                     $this->releaseOwnReservation($prev, $next);
+                    // And the same law fleet-wide (myanimelist-024): the
+                    // shared award this caller booked but will never spend
+                    // goes back under the same guarded undo.
+                    $this->releaseSharedAward($sharedAward, null);
                     $this->log()?->debug('MAL rate limiter degraded: refusing request after ' . $this->rateLimitSleepFailures . ' consecutive rate-limit sleep failures');
 
                     return false;
@@ -2183,6 +2293,12 @@ final class MyanimelistTransport
                     if ($this->lastRequestTimestamp === $next && $next > $currentDeadline) {
                         $this->lastRequestTimestamp = $currentDeadline;
                     }
+                    // Same clamp fleet-wide (myanimelist-024): this caller's
+                    // shared award must not sit further out than the window
+                    // it is deferring to, and the undo is guarded to its own
+                    // written floor, so a later actor's queue is never
+                    // rewound.
+                    $this->releaseSharedAward($sharedAward, $currentDeadline);
                     $this->log()?->debug('MAL lookup deferred by back-off: window re-opened past the bounded park limit');
 
                     return false;
@@ -2240,5 +2356,98 @@ final class MyanimelistTransport
         if ($this->lastRequestTimestamp === $mine) {
             $this->lastRequestTimestamp = $prev;
         }
+    }
+
+    /**
+     * Undo or clamp this caller's SHARED reservation on a defer/refusal
+     * return — the fleet-wide twin of {@see releaseOwnReservation()}
+     * (myanimelist-024, S-mal-015).
+     *
+     * No-op when no ledger is wired or when this caller never won a shared
+     * award. The ledger's own guard is what makes the two call shapes safe:
+     * the write is refused unless the stored floor is still exactly the one
+     * this caller wrote, so an actor that has been overtaken by the fleet
+     * queue cannot rewind a reservation some real request still owes — the
+     * same subsumption law the per-process release applies.
+     *
+     * @param ?array{written: float, prior: float} $award    The award's
+     *     written/prior floors as {@see MyanimelistRateLedger::reserve()}
+     *     reported them, or null when this caller reserved nothing.
+     * @param ?float $floorSec  The floor to restore: null hands back the
+     *     prior floor (the caller never issues at all), a value clamps down
+     *     to the window edge the caller is deferring to.
+     */
+    private function releaseSharedAward(?array $award, ?float $floorSec): void
+    {
+        if ($award === null || $this->rateLedger === null) {
+            return;
+        }
+
+        $this->rateLedger->lowerFloor($award['written'], $floorSec ?? $award['prior']);
+    }
+
+    /**
+     * The Arm-1 deferral diagnosis line, phrased against what actually owed
+     * the wait (S-mal-013 r1, extended fleet-wide by myanimelist-024).
+     *
+     * The owed wait is max(now, last+1, deadline) — or, when a shared award
+     * refused it, the machine-wide floor — so plain inter-request queue depth
+     * trips the arm with no back-off in force, and the message must not blame
+     * a "recorded window" for it.
+     *
+     * @param ?float $fleetFloorSec The shared floor that refused the
+     *     reservation, or null when the owed wait came from this process's
+     *     own ledger.
+     */
+    private function deferralDiagnostic(float $wait, float $maxParkSec, ?float $fleetFloorSec): string
+    {
+        if ($fleetFloorSec !== null) {
+            $now = ($this->clock)();
+            $liveDeadline = $this->retryAfterUntil;
+
+            return 'MAL lookup deferred by back-off: owed pacing ' . \number_format($wait, 3) . 's exceeds the '
+                . \number_format($maxParkSec, 3) . 's request deadline envelope (shared fleet floor at '
+                . \number_format($fleetFloorSec, 3) . 's'
+                . ($liveDeadline > $now
+                    ? ', Retry-After window open for a further ' . \number_format($liveDeadline - $now, 3) . 's'
+                    : ', no local Retry-After window in force')
+                . ')';
+        }
+
+        $now = ($this->clock)();
+        $liveDeadline = $this->retryAfterUntil;
+
+        return 'MAL lookup deferred by back-off: owed pacing ' . \number_format($wait, 3) . 's exceeds the '
+            . \number_format($maxParkSec, 3) . 's request deadline envelope ('
+            . ($liveDeadline > $now
+                ? 'Retry-After window open for a further ' . \number_format($liveDeadline - $now, 3) . 's'
+                : 'no recorded Retry-After window in force')
+            . ')';
+    }
+
+    /**
+     * One-time warning that the machine-wide pacing leg is unavailable and
+     * the limiter has degraded to per-process spacing (myanimelist-024).
+     *
+     * Warn-once per transport instance, like the regime gate's latch: a
+     * permanently unopenable file must not add a line per lookup, but the
+     * degradation must not be silent either — the aggregate cap is off and
+     * only this line says so. The path is the diagnosis, so it is named,
+     * scrubbed like every other log payload (a venue-supplied path is not
+     * trusted bytes).
+     */
+    private function warnRateLedgerUnavailable(): void
+    {
+        if ($this->rateLedgerDegradeWarned || $this->rateLedger === null) {
+            return;
+        }
+
+        $this->rateLedgerDegradeWarned = true;
+        $this->log()?->warning(
+            'myanimelist rate limiter degraded to per-process pacing: the shared pacing file at '
+            . self::scrubForLog($this->rateLedger->statePath())
+            . ' could not be transacted, so a fleet of N resident workers can again present roughly'
+            . ' N/s to MAL instead of the machine-wide 1/s — check that the temp dir is writable'
+        );
     }
 }

@@ -207,8 +207,20 @@ Like the adapter-routed bridge calls, it honors the PG-171 disable latch: after
   and `adult_rating` vanishes. Every key
   the parsers read is requested; if you edit `DETAIL_FIELDS` or the search
   `fields=`, keep the consumed set complete.
-- **Rate limiting**: ~1 request/second per resident worker (the limiter is
-  process-local, so a server pool of N workers can present up to N/s to MAL);
+- **Rate limiting**: ~1 request/second **machine-wide** (myanimelist-024). The
+  inter-request floor is a shared token bucket — one flock-guarded state file
+  every resident worker transacts (`MyanimelistRateLedger`), so a pool of N
+  workers that wakes at one instant is awarded slots stacked one interval
+  apart instead of each worker's private ledger licensing its own 1/s (the
+  synchronized ~14-deep burst the estate-default 14-worker pool used to
+  present). Honest residuals: the `Retry-After` window stays process-local, so
+  a 429/503 parks only the worker that read the header (the shared bucket caps
+  the fleet's rate, never broadcasts one worker's server-named window); and if
+  the state file cannot be opened, locked, read or written the limiter
+  degrades to per-process pacing — roughly N/s aggregate again — with one
+  logged warning naming the path, never to unpaced issuing. The venue default
+  is `sys_get_temp_dir()/phlix-myanimelist-rate.json`, overridable with
+  `PHLIX_MAL_RATE_STATE` (a path, or `off` to decline cross-process pacing);
   a `Retry-After` on 429/503 is honored
   but clamped to 300s (non-finite header values fall back to the default
   interval) so one pathological response can never park a resident worker

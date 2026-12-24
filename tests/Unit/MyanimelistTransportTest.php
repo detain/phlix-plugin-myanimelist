@@ -1494,7 +1494,16 @@ final class MyanimelistTransportTest extends TestCase
         $provider = $this->makeProvider([
             'api.myanimelist.net' => new Response(200, [], '{"id":7,"title":"Fresh"}'),
         ]);
-        $provider->setClockForTest(static fn(): float => 1000.0);
+        $now = 1000.0;
+        $provider->setClockForTest(static function () use (&$now): float {
+            return $now;
+        });
+        // Realistic park semantics (S-mal-013): a sleep that ran advances the
+        // monotonic base, so the limiter's reserve-before-yield never drifts
+        // the owed wait past the bounded-park envelope on a fixed base.
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$now): void {
+            $now += $seconds;
+        });
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $cacheProp = $ref->getProperty('cache');
@@ -3546,5 +3555,276 @@ final class MyanimelistTransportTest extends TestCase
             $this->readTransportProp($provider, 'retryAfterUntil'),
             'a 429 answered across the disable cycle must not pace the new generation\'s limiter'
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // S-mal-013 rate-limiter enforcement: bounded park, wake re-check,
+    // fail-safe sleep (phlix-myanimelist-016/-017/-023)
+    // -------------------------------------------------------------------------
+
+    /**
+     * phlix-myanimelist-017: the leader leg's inline park is capped to the
+     * request deadline envelope (HTTP_TIMEOUT_SEC + 1). A recorded back-off
+     * that outlasts the window answers null — 'deferred by back-off' —
+     * instead of parking every distinct miss for the full Retry-After, and
+     * the deferral is clean: no park burned on a window the caller will
+     * defer anyway, no request issued, the slot reservation STANDING for
+     * the pacing law, and the deadline surviving for whoever comes after
+     * the window (this caller never waited it out).
+     */
+    public function test_leader_defers_a_back_off_past_the_envelope_without_parking_or_issuing(): void
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $counters = new \stdClass();
+        $counters->requests = 0;
+
+        $fakeClient = new class ($counters) extends Client {
+            public function __construct(private \stdClass $counters)
+            {
+                // Deliberately skip parent::__construct(): the real ctor builds
+                // a ConnectionPool + coroutine Channel that need a running loop.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->counters->requests++;
+
+                return null;
+            }
+        };
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
+
+        $provider->setClockForTest(static fn (): float => 1_000.0);
+
+        /** @var list<float> $sleeps */
+        $sleeps = [];
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+        });
+        $provider->setWaitTickForTest(static function (): void {
+        });
+
+        // 15 s recorded window against the 11 s envelope.
+        $until = $ref->getProperty('retryAfterUntil');
+        $until->setAccessible(true);
+        $until->setValue($this->transportOf($provider), 1_015.0);
+
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
+
+        $this->assertSame(0, $counters->requests, 'a deferred leader must not touch the transport');
+        $this->assertSame([], $sleeps, 'deferral must not burn budget on a park that ends in the same no-result answer');
+        $this->assertSame(
+            1_015.0,
+            $this->lastRequestTimestampOf($provider),
+            'the slot reservation stands through the deferral — the pacing law is kept for the next caller'
+        );
+        $this->assertSame(
+            1_015.0,
+            $this->retryAfterUntil($provider),
+            'the deadline survives: this caller never waited it out'
+        );
+    }
+
+    /**
+     * The other side of the cap: a window INSIDE the envelope is still
+     * honored end-to-end through the real leader leg — parked, issued,
+     * consumed. (The isolated seam drive lives in the provider suite's
+     * 503 end-to-end pin; this proves the httpGetJson wiring passes the
+     * budget through and proceeds on a permitted park.)
+     */
+    public function test_leader_parks_a_window_inside_the_envelope_and_issues(): void
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $counters = new \stdClass();
+        $counters->requests = 0;
+
+        $response = new Response(200, [], '{"id":1,"title":"Cowboy Bebop"}');
+        $fakeClient = new class ($counters, $response) extends Client {
+            public function __construct(private \stdClass $counters, private Response $response)
+            {
+                // Deliberately skip parent::__construct().
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->counters->requests++;
+                ($options['success'])($this->response);
+
+                return null;
+            }
+        };
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
+
+        $provider->setClockForTest(static fn (): float => 1_000.0);
+
+        /** @var list<float> $sleeps */
+        $sleeps = [];
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+        });
+        $provider->setWaitTickForTest(static function (): void {
+        });
+
+        // 8 s recorded window — inside the 11 s envelope.
+        $until = $ref->getProperty('retryAfterUntil');
+        $until->setAccessible(true);
+        $until->setValue($this->transportOf($provider), 1_008.0);
+
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
+
+        $this->assertIsArray($result);
+        $this->assertSame(1, $result['id'], 'a window inside the envelope is waited out, then the request issues');
+        $this->assertSame([8.0], $sleeps, 'the full recorded window is slept, exactly');
+        $this->assertSame(1, $counters->requests);
+        $this->assertSame(0.0, $this->retryAfterUntil($provider), 'the caller that waited the deadline out consumes it');
+    }
+
+    /**
+     * phlix-myanimelist-016: a caller waking into a NEWER recorded back-off
+     * (another request earned a 429 while it slept) re-anchors its slot and
+     * re-parks against the newer deadline — bounded — instead of issuing
+     * one self-inflicted request into a window the server just re-opened.
+     */
+    public function test_caller_waking_into_a_newer_back_off_re_parks_instead_of_issuing(): void
+    {
+        $provider = new class(['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            public function enforceRateLimit(): bool
+            {
+                return parent::enforceRateLimit();
+            }
+        };
+
+        $provider->setClockForTest(static fn (): float => 1_000.0);
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $until = $ref->getProperty('retryAfterUntil');
+        $until->setAccessible(true);
+        $until->setValue($this->transportOf($provider), 1_002.0);
+        $last = $ref->getProperty('lastRequestTimestamp');
+        $last->setAccessible(true);
+        $last->setValue($this->transportOf($provider), 0.0);
+
+        /** @var list<float> $sleeps */
+        $sleeps = [];
+        $bumped = false;
+        $self = $this;
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps, &$bumped, $until, $self, $provider): void {
+            $sleeps[] = $seconds;
+            if (!$bumped) {
+                $bumped = true;
+                // A different request's 429 re-opens the window while this
+                // caller is parked.
+                $until->setValue($self->transportOf($provider), 1_010.0);
+            }
+        });
+
+        $this->assertTrue($provider->enforceRateLimit());
+
+        $this->assertSame([2.0, 10.0], $sleeps, 'wake into a newer deadline must re-park against it, not issue through it');
+        $this->assertSame(1_010.0, $this->lastRequestTimestampOf($provider), 'the slot re-anchors to the newer deadline');
+        $this->assertSame(0.0, $this->retryAfterUntil($provider), 'the caller that waited the newer deadline out consumes it');
+    }
+
+    /**
+     * The bound on arm 2: a window that keeps re-opening under the caller
+     * (each wake sees a newer deadline) is given RATE_LIMIT_MAX_PARK_ROUNDS
+     * re-anchors, then the caller defers with the deadline intact rather
+     * than parking forever or issuing unpaced.
+     */
+    public function test_bounded_park_gives_up_when_the_window_keeps_re_opening(): void
+    {
+        $provider = new class(['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            public function enforceRateLimit(): bool
+            {
+                return parent::enforceRateLimit();
+            }
+        };
+
+        $provider->setClockForTest(static fn (): float => 1_000.0);
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $until = $ref->getProperty('retryAfterUntil');
+        $until->setAccessible(true);
+        $until->setValue($this->transportOf($provider), 1_001.0);
+        $last = $ref->getProperty('lastRequestTimestamp');
+        $last->setAccessible(true);
+        $last->setValue($this->transportOf($provider), 0.0);
+
+        /** @var list<float> $sleeps */
+        $sleeps = [];
+        $self = $this;
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps, $until, $self, $provider): void {
+            $sleeps[] = $seconds;
+            // Every wake sees a strictly newer deadline: a hostile churn of
+            // 429s keeps re-opening the window.
+            $until->setValue($self->transportOf($provider), $until->getValue($self->transportOf($provider)) + 1.0);
+        });
+
+        $this->assertFalse($provider->enforceRateLimit(), 'the park is bounded: past the round cap the caller defers');
+        $this->assertCount(5, $sleeps, 'one initial park plus RATE_LIMIT_MAX_PARK_ROUNDS re-anchored parks');
+        $this->assertSame(1_006.0, $this->retryAfterUntil($provider), 'the surviving deadline is left intact for the next caller');
+    }
+
+    /**
+     * phlix-myanimelist-023: consecutive timerSleep throws are COUNTED.
+     * A lone throw keeps the never-throw posture (contained, request
+     * proceeds); the third consecutive throw refuses the request instead
+     * of fail-open issuing with zero spacing, and refusal persists while
+     * the timer stays dead. Any park that actually runs resets the streak
+     * — a transient thrower (teardown race) self-heals.
+     */
+    public function test_consecutive_sleep_throws_degrade_the_limiter_to_refusal_not_fail_open(): void
+    {
+        $provider = new class(['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            public function enforceRateLimit(): bool
+            {
+                return parent::enforceRateLimit();
+            }
+        };
+
+        $provider->setClockForTest(static fn (): float => 1_000.0);
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $last = $ref->getProperty('lastRequestTimestamp');
+        $last->setAccessible(true);
+        $last->setValue($this->transportOf($provider), 1_000.0);
+
+        $throws = 0;
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$throws): void {
+            $throws++;
+
+            throw new \RuntimeException('timer dead');
+        });
+
+        $this->assertTrue($provider->enforceRateLimit(), 'throw 1: contained, never-throw posture kept');
+        $this->assertTrue($provider->enforceRateLimit(), 'throw 2: still under the degradation cap');
+        $this->assertFalse($provider->enforceRateLimit(), 'throw 3: the limiter degrades to refusal, not fail-open');
+        $this->assertFalse($provider->enforceRateLimit(), 'the refusal persists while the timer stays dead');
+        $this->assertSame(4, $throws);
+
+        // Self-heal: one park that actually runs clears the streak.
+        /** @var list<float> $sleeps */
+        $sleeps = [];
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+        });
+        $this->assertTrue($provider->enforceRateLimit(), 'a live timer resumes issue — the degradation self-heals');
+        $this->assertSame([5.0], $sleeps, 'the inter-request law still paces from the reservations burned during the outage');
+
+        // And a fresh streak must be counted before refusal again.
+        $provider->setTimerSleepForTest(static function (float $seconds): void {
+            throw new \RuntimeException('timer dead');
+        });
+        $this->assertTrue($provider->enforceRateLimit(), 'one contained throw after healing must not re-refuse');
     }
 }

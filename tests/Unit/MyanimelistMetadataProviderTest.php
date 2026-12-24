@@ -3680,8 +3680,13 @@ final class MyanimelistMetadataProviderTest extends TestCase
      * handleResponseObject), not just in the isolated parser tests. Deleting
      * the `|| $status === 503` arm makes handleResponseObject treat 503 like
      * any other non-2xx: no deadline is recorded, and the next lookup waits
-     * only the 1 s request interval instead of the advertised 30 s — both
+     * only the 1 s request interval instead of the advertised 8 s — both
      * deadline assertions below then go RED.
+     *
+     * S-mal-013: the advertised window sits inside the leader's inline-park
+     * envelope (HTTP_TIMEOUT_SEC + 1 = 11 s), so the second lookup still
+     * parks and issues — a window past the envelope now defers instead
+     * (pinned separately in MyanimelistTransportTest).
      */
     public function test_503_response_records_retry_after_backoff_end_to_end(): void
     {
@@ -3694,7 +3699,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
             $sleeps[] = $seconds;
         });
 
-        $fakeClient = new class(new \Workerman\Http\Response(503, ['Retry-After' => '30'], 'service unavailable')) extends \Workerman\Http\Client {
+        $fakeClient = new class(new \Workerman\Http\Response(503, ['Retry-After' => '8'], 'service unavailable')) extends \Workerman\Http\Client {
             public function __construct(private \Workerman\Http\Response $response)
             {
                 // Deliberately skip parent::__construct(): the real ctor builds
@@ -3720,20 +3725,20 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $cache->setAccessible(true);
 
         // First lookup: served a 503 -> the failure shape, nothing cached, and
-        // the recorded deadline is clock() + 30 s on the fake monotonic base.
+        // the recorded deadline is clock() + 8 s on the fake monotonic base.
         $this->assertSame([], $provider->fetchAnimeMetadata(1));
-        $this->assertSame(1_030.0, $retryAfter->getValue($this->transportOf($provider)));
+        $this->assertSame(1_008.0, $retryAfter->getValue($this->transportOf($provider)));
         $this->assertSame([], $sleeps, 'the first request is not rate-limited');
         $this->assertCount(0, $cache->getValue($this->transportOf($provider)), 'a 503 body is never cached');
 
         // Second lookup: the recorded deadline gates it — enforceRateLimit()
-        // sleeps exactly the 30 s the header advertised (not the 1 s interval,
+        // sleeps exactly the 8 s the header advertised (not the 1 s interval,
         // not an arbitrary wait), consumes the deadline...
         $this->assertSame([], $provider->fetchAnimeMetadata(1));
-        $this->assertSame([30.0], $sleeps);
+        $this->assertSame([8.0], $sleeps);
 
         // ...and the fresh 503 re-records it for whoever comes next.
-        $this->assertSame(1_030.0, $retryAfter->getValue($this->transportOf($provider)));
+        $this->assertSame(1_008.0, $retryAfter->getValue($this->transportOf($provider)));
     }
 
     /**
@@ -3835,16 +3840,21 @@ final class MyanimelistMetadataProviderTest extends TestCase
     {
         $provider = $this->makeHttpDriver();
 
-        $provider->setTimerSleepForTest(static function (float $seconds): void {
-        });
-        $provider->setWaitTickForTest(static function (): void {
-        });
-        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
-
         $now = 1000.0;
         $provider->setClockForTest(static function () use (&$now): float {
             return $now;
         });
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$now): void {
+            // A park that actually ran advances the monotonic base — what
+            // Timer::sleep genuinely does in production. A no-op sleep on a
+            // fixed base drifts the reserve-before-yield slot forward 1 s per
+            // lookup, which the bounded inline park (S-mal-013) correctly
+            // defers once the owed wait passes the deadline envelope.
+            $now += $seconds;
+        });
+        $provider->setWaitTickForTest(static function (): void {
+        });
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
 
         $client = new class ($responder) extends \Workerman\Http\Client {
             public int $requests = 0;

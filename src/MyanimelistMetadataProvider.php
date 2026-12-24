@@ -887,11 +887,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::enforceRateLimit (S-myanimelist-23).
-     * @return void
+     * @return bool true = the caller may issue; false = deferred by back-off
+     *     or limiter degraded (S-mal-013).
      */
-    protected function enforceRateLimit(): void
+    protected function enforceRateLimit(): bool
     {
-        $this->transport()->enforceRateLimit();
+        return $this->transport()->enforceRateLimit();
     }
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::recordRetryAfterFromResponse (S-myanimelist-23).

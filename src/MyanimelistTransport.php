@@ -112,6 +112,45 @@ final class MyanimelistTransport
     private const MAX_RETRY_AFTER_SEC = 300.0;
 
     /**
+     * Upper bound (seconds) on the inline park a rate-limited leader takes
+     * inside {@see enforceRateLimit()} before the lookup defers instead of
+     * issuing (phlix-myanimelist-017, S-mal-013).
+     *
+     * A single recorded 429/503 back-off can legitimately name up to
+     * {@see MAX_RETRY_AFTER_SEC}; parking every subsequent distinct miss
+     * through that whole window, serially per worker, turned one rate-limit
+     * event into 5-minute stalls. The leader's park is capped to the same
+     * envelope a request itself is given — {@see HTTP_TIMEOUT_SEC} plus the
+     * 1 s grace {@see awaitFlight()} allows a joiner. Past the cap the
+     * lookup answers null, logged as 'deferred by back-off', and the slot
+     * reservation stands for whoever comes after the window.
+     */
+    private const RATE_LIMIT_MAX_INLINE_PARK_SEC = self::HTTP_TIMEOUT_SEC + 1.0;
+
+    /**
+     * Consecutive {@see self::$timerSleep} throws tolerated before the
+     * limiter degrades to REFUSING requests instead of issuing unpaced
+     * (phlix-myanimelist-023, S-mal-013).
+     *
+     * The never-throw lookup posture stays: a lone throw (worker-teardown
+     * race, hook edge case) is contained as before and the request
+     * proceeds. A PERSISTENT thrower, though, silently degenerates the
+     * limiter to zero spacing — fail-open. Counting consecutive throws
+     * turns that degradation into a refusal (no-result answer) which
+     * self-heals the moment one park actually runs.
+     */
+    private const RATE_LIMIT_MAX_SLEEP_FAILURES = 3;
+
+    /**
+     * Hard ceiling on park rounds inside {@see enforceRateLimit()} — the
+     * belt-and-braces bound on the wake re-check loop
+     * (phlix-myanimelist-016) for drivers whose clock never advances; the
+     * production bound is the {@see RATE_LIMIT_MAX_INLINE_PARK_SEC} budget
+     * itself, which defers once a required park would overrun it.
+     */
+    private const RATE_LIMIT_MAX_PARK_ROUNDS = 4;
+
+    /**
      * How long (seconds) an in-memory cached API response stays fresh.
      *
      * The provider lives in long-lived resident workers; without a TTL a URL
@@ -291,6 +330,14 @@ final class MyanimelistTransport
     private float $retryAfterUntil = 0.0;
 
     /**
+     * Consecutive throws of {@see self::$timerSleep} — one contained throw
+     * keeps the never-throw posture, {@see RATE_LIMIT_MAX_SLEEP_FAILURES}
+     * in a row degrade the limiter to refusal (phlix-myanimelist-023,
+     * S-mal-013). Reset by any park that actually ran.
+     */
+    private int $rateLimitSleepFailures = 0;
+
+    /**
      * In-memory response cache: md5(url) => [decoded JSON object, monotonic
      * fetch stamp].
      *
@@ -397,8 +444,9 @@ final class MyanimelistTransport
      * fake in tests when Workerman's Timer is not available.
      *
      * The default (`Timer::sleep`) is only non-blocking under a coroutine
-     * runtime; in an UNHOOKED worker it parks the process for the full delay
-     * (up to MAX_RETRY_AFTER_SEC). That regime is refused upstream by
+     * runtime; in an UNHOOKED worker it parks the process for the delay
+     * (capped on the leader leg at RATE_LIMIT_MAX_INLINE_PARK_SEC since
+     * S-mal-013). That regime is refused upstream by
      * {@see coroutineHooksActive()} in {@see httpGetJson()} — the sleep is
      * never reached on a real unhooked worker (phlix-myanimelist-001).
      *
@@ -720,7 +768,14 @@ final class MyanimelistTransport
      * response so concurrent lookups of one URL cost a single limiter slot
      * and a single round trip (phlix-myanimelist-005/-050); a follower whose
      * leader parked no answer (failure / over-cap uncached) takes a fresh
-     * flight, and a leader bound-exceeded await answers no-result.
+     * flight, and a leader bound-exceeded await answers no-result. The
+     * limiter leg itself can now refuse the leader too (S-mal-013): a park
+     * that would overrun the request's deadline envelope defers to null
+     * ('deferred by back-off', phlix-myanimelist-017), a caller waking into
+     * a newer recorded back-off re-parks against it bounded
+     * (phlix-myanimelist-016), and a persistently throwing sleep degrades
+     * the limiter to refusal instead of fail-open issuing
+     * (phlix-myanimelist-023).
      *
      * @param string $url Absolute MAL API URL (already query-encoded).
      *
@@ -748,8 +803,8 @@ final class MyanimelistTransport
         // phlix-myanimelist-001: coroutine-regime gate. Every wait leg below
         // (enforceRateLimit's Timer::sleep and requestAndWait's deadline-loop
         // tick) assumes runtime hooks make blocking calls yield; without them
-        // a lookup parks the RESIDENT worker — 11 s per call, up to
-        // MAX_RETRY_AFTER_SEC per recorded back-off — instead of honoring the
+        // a lookup parks the RESIDENT worker — 11 s per call, at most the
+        // inline-park envelope per recorded back-off (S-mal-013) — instead of honoring the
         // non-blocking MetadataSourceInterface contract. Refuse the regime
         // once, loudly, and short-circuit before a limiter slot is spent.
         // This gate is the lookup path's fail-fast, NOT the only guard:
@@ -807,7 +862,15 @@ final class MyanimelistTransport
         $flightGeneration = $this->generation;
         $this->inFlight[$cacheKey] = true;
         try {
-            $this->enforceRateLimit();
+            // S-mal-013: the leader's park is capped to the request's own
+            // deadline envelope — a recorded window that outlasts it answers
+            // no-result ('deferred by back-off') instead of stalling every
+            // distinct miss behind the full Retry-After, and a persistently
+            // throwing sleep degrades the limiter to refusal rather than
+            // issuing unpaced.
+            if (!$this->enforceRateLimit(self::RATE_LIMIT_MAX_INLINE_PARK_SEC)) {
+                return null;
+            }
 
             // phlix-myanimelist-005: belt re-check AFTER the limiter sleep.
             // With the map above this window is already closed for same-URL
@@ -1767,22 +1830,48 @@ final class MyanimelistTransport
     }
 
     /**
-     * Sleep, if necessary, so consecutive API requests stay below the rate
-     * limit and honour any recorded `Retry-After` back-off.
+     * Park, if necessary, so consecutive API requests stay below the rate
+     * limit and honour any recorded `Retry-After` back-off — bounded, and
+     * fail-safe against a broken timer (S-mal-013).
      *
      * Uses the injected sleep (Workerman's Timer::sleep() by default) so the
      * pause yields to the event loop rather than blocking the worker under the
      * Swoole runtime. The yield is HOOK-CONDITIONAL (phlix-myanimelist-001):
      * unhooked workers are refused upstream by the regime gate in
-     * {@see httpGetJson()} — this method's only call path — so a real 429
-     * back-off can never park a worker for the delay on its own thread.
+     * {@see httpGetJson()} — the leader leg that calls this method on the
+     * lookup path — so a real 429 back-off can never park a worker for the
+     * delay on its own thread.
      *
-     * @return void
+     * Three enforcement arms (phlix-myanimelist-016/-017/-023):
+     *
+     * 1. Bounded park (017): when $maxParkSec is given, a required wait
+     *    that would overrun that budget is NOT partially slept — the
+     *    caller defers immediately (false), keeping the reservation and the
+     *    deadline intact for whoever comes after the window. The leader leg
+     *    passes the request's deadline envelope, so one recorded 429 can no
+     *    longer stall every distinct miss for its full length.
+     * 2. Wake re-check (016): after each park the recorded deadline is
+     *    re-read; a NEWER back-off (one recorded while this caller slept)
+     *    re-anchors the slot and re-parks against it — bounded by
+     *    {@see RATE_LIMIT_MAX_PARK_ROUNDS} rounds and the same budget —
+     *    instead of issuing one self-inflicted request into a window the
+     *    server just re-opened.
+     * 3. Fail-safe sleep (023): a throwing sleep is still contained (the
+     *    lookup path's never-throw posture), but consecutive throws are
+     *    counted: at {@see RATE_LIMIT_MAX_SLEEP_FAILURES} the call is
+     *    REFUSED (false) instead of fail-open issuing unpaced, and it stays
+     *    refused until a park actually runs — any successful sleep resets
+     *    the streak, so a transient thrower (teardown race) self-heals.
+     *
+     * @param ?float $maxParkSec Inline-park budget in seconds; null (the
+     *     reflection-pinned seam default) parks without a budget cap.
+     *
+     * @return bool true = this caller may issue (slot reserved and slept
+     *     out); false = deferred by back-off or limiter degraded — the
+     *     caller must answer no-result without touching the transport.
      */
-    public function enforceRateLimit(): void
+    public function enforceRateLimit(?float $maxParkSec = null): bool
     {
-        $now = ($this->clock)();
-
         // Reserve this caller's slot BEFORE yielding: the next permitted
         // instant honours both the inter-request interval and any recorded
         // Retry-After deadline — all terms are readings on the monotonic
@@ -1790,23 +1879,85 @@ final class MyanimelistTransport
         // it synchronously means a concurrent caller entering while we sleep
         // computes its own slot after ours.
         $observedDeadline = $this->retryAfterUntil;
-        $next = max($now, $this->lastRequestTimestamp + self::RATE_LIMIT_INTERVAL_SEC, $observedDeadline);
+        $next = max(($this->clock)(), $this->lastRequestTimestamp + self::RATE_LIMIT_INTERVAL_SEC, $observedDeadline);
         $this->lastRequestTimestamp = $next;
 
-        $wait = $next - $now;
-        if ($wait > 0.0) {
+        // Arms 1 + 2: bounded park with wake re-check. Each round re-reads
+        // the clock, and a wake into a strictly newer recorded deadline
+        // re-anchors (and re-publishes) the slot before parking again.
+        $budgetSpent = 0.0;
+        $rounds = 0;
+
+        while (true) {
+            $wait = $next - ($this->clock)();
+            if ($wait <= 0.0) {
+                break;
+            }
+
+            // Arm 1: the window does not close inside this caller's
+            // envelope. Do not burn the budget on a park that ends in the
+            // same no-result answer — defer at once. The reservation
+            // stands (pacing law for the next caller) and the deadline is
+            // deliberately NOT cleared: this caller never waited it out.
+            if ($maxParkSec !== null && $budgetSpent + $wait > $maxParkSec) {
+                $this->log()?->debug('MAL lookup deferred by back-off: recorded window outlasts the request deadline envelope');
+
+                return false;
+            }
+
             try {
                 ($this->timerSleep)($wait);
+                // Arm 3: a park that actually ran proves the timer alive.
+                $this->rateLimitSleepFailures = 0;
             } catch (\Throwable $e) {
-                // Preserve the never-throw posture of the lookup path.
+                // Preserve the never-throw posture of the lookup path —
+                // but count it, so a persistent thrower degrades to
+                // refusal instead of fail-open zero spacing.
+                $this->rateLimitSleepFailures++;
                 $this->log()?->debug('MAL rate-limit sleep failed: ' . self::scrubForLog($e->getMessage()));
+
+                if ($this->rateLimitSleepFailures >= self::RATE_LIMIT_MAX_SLEEP_FAILURES) {
+                    $this->log()?->debug('MAL rate limiter degraded: refusing request after ' . $this->rateLimitSleepFailures . ' consecutive rate-limit sleep failures');
+
+                    return false;
+                }
             }
+
+            $budgetSpent += $wait;
+
+            // Arm 2: did a fresh 429/503 re-open the window while we slept?
+            // Only a deadline strictly newer than the one observed (at
+            // entry or at the last re-anchor) extends the park; the
+            // inter-request reservation never moves back.
+            $currentDeadline = $this->retryAfterUntil;
+            if ($currentDeadline > $observedDeadline) {
+                if ($rounds >= self::RATE_LIMIT_MAX_PARK_ROUNDS) {
+                    // The window keeps advancing under us past the round
+                    // bound — same honest answer as the budget arm rather
+                    // than an unpaced issue.
+                    $this->log()?->debug('MAL lookup deferred by back-off: window re-opened past the bounded park limit');
+
+                    return false;
+                }
+
+                $observedDeadline = $currentDeadline;
+                $next = max($next, $currentDeadline);
+                $this->lastRequestTimestamp = $next;
+                $rounds++;
+
+                continue;
+            }
+
+            break;
         }
 
         // Clear the back-off only if it is still the deadline we observed; a
-        // newer 429/503 recorded while we slept must survive.
+        // newer 429/503 recorded while we slept must survive. (Reached only
+        // after a full park — the defer arms return before it.)
         if ($observedDeadline > 0.0 && $this->retryAfterUntil === $observedDeadline) {
             $this->retryAfterUntil = 0.0;
         }
+
+        return true;
     }
 }

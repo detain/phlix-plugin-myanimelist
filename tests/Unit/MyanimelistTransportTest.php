@@ -2941,4 +2941,207 @@ final class MyanimelistTransportTest extends TestCase
             'a direct unhooked requestAndWait must never build the transport'
         );
     }
+
+    // -------------------------------------------------------------------------
+    // S-mal-005 (phlix-myanimelist-006/-007): generation seal of the
+    // disable/re-enable cycle
+    // -------------------------------------------------------------------------
+
+    /**
+     * Read a private MyanimelistTransport property through the parent class —
+     * the harness drivers are anonymous subclasses and cannot see private
+     * parent declarations.
+     */
+    private function readTransportProp(MyanimelistMetadataProvider $provider, string $name): mixed
+    {
+        $prop = (new \ReflectionClass(MyanimelistTransport::class))->getProperty($name);
+        $prop->setAccessible(true);
+
+        return $prop->getValue($this->transportOf($provider));
+    }
+
+    /**
+     * Start one leader fiber for $url through the real fiber harness, then run
+     * the disable/re-enable cycle while it is parked mid-flight: onDisable()
+     * drops transport state (and, since S-mal-005, bumps the enable
+     * generation that seals this leader's remaining writes), and the pooled
+     * client is re-armed the way the existing re-enable test does —
+     * dropState() nulls it (phlix-myanimelist-027).
+     *
+     * @return \Fiber The still-parked leader from the previous generation.
+     */
+    private function runLeaderAcrossDisable(
+        MyanimelistMetadataProvider $provider,
+        \stdClass $counters,
+        string $url
+    ): \Fiber {
+        $leader = new \Fiber(static fn (): ?array => $provider->httpGetJson($url));
+        $leader->start();
+
+        $this->assertTrue($leader->isSuspended(), 'the leader must be parked awaiting its transport response');
+        $this->assertSame(1, $counters->requests, 'the leader must have issued its request before the disable cycle');
+
+        $provider->onDisable();
+
+        $prop = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
+        $prop->setAccessible(true);
+        $prop->setValue($this->transportOf($provider), $counters->transport);
+
+        return $leader;
+    }
+
+    /**
+     * Deliver the oldest pending transport response — the event loop's role,
+     * one delivery at a time so a test can interleave one flight's completion
+     * with another still running.
+     */
+    private function deliverNextResponse(\stdClass $counters): void
+    {
+        $this->assertNotEmpty($counters->transport->pending, 'expected a pending transport response to deliver');
+        [$response, $options] = array_shift($counters->transport->pending);
+        ($options['success'])($response);
+    }
+
+    /**
+     * phlix-myanimelist-006: a leader in flight across a disable/re-enable
+     * cycle must not let its finally-unset kill the NEW generation's
+     * re-registered flight for the same URL.
+     *
+     * PRE-FIX THIS IS RED BY DESIGN (measure-from-red): the stale finally
+     * unset the key unconditionally, so the fresh leader's flight entry died
+     * with the old leader's completion and later waiters would double-book
+     * the transport for that URL.
+     */
+    public function test_a_stale_finally_cannot_kill_the_re_registered_flight(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+
+        $provider = $this->makeFiberProvider([
+            'api.myanimelist.net' => new Response(200, [], '{"id":1,"title":"Cowboy Bebop"}'),
+        ], $counters);
+
+        $url = 'https://api.myanimelist.net/v2/anime/1';
+        $key = md5($url);
+
+        $leader = $this->runLeaderAcrossDisable($provider, $counters, $url);
+
+        // The re-enabled provider starts a fresh lookup of the same URL: the
+        // map dropState() cleared makes it the new generation's leader, and
+        // it registers the key before parking in its rate-limit sleep.
+        $fresh = new \Fiber(static fn (): ?array => $provider->httpGetJson($url));
+        $fresh->start();
+        $this->assertTrue($fresh->isSuspended());
+        $this->assertArrayHasKey($key, $this->readTransportProp($provider, 'inFlight'), 'the fresh leader must have registered its flight');
+
+        // Deliver ONLY the old leader's response and run it to completion:
+        // its finally leg executes while the new generation's entry is live.
+        $this->deliverNextResponse($counters);
+        $leader->resume();
+        $this->assertTrue($leader->isTerminated());
+
+        $this->assertArrayHasKey(
+            $key,
+            $this->readTransportProp($provider, 'inFlight'),
+            'a stale leader\'s finally must not unset the new generation\'s re-registered flight'
+        );
+
+        // The fresh leader runs out normally and clears its own flight.
+        $fresh->resume();
+        $this->assertSame(2, $counters->requests, 'the fresh leader proceeds to its own request after the limiter sleep');
+        $this->deliverNextResponse($counters);
+        $fresh->resume();
+        $this->assertTrue($fresh->isTerminated());
+
+        $this->assertSame(['id' => 1, 'title' => 'Cowboy Bebop'], $fresh->getReturn());
+        $this->assertSame([], $this->readTransportProp($provider, 'inFlight'), 'the fresh generation\'s own finally clears its flight');
+        $this->assertArrayHasKey($key, $this->cacheOf($provider), 'the fresh leader parks its answer in the new generation');
+    }
+
+    /**
+     * phlix-myanimelist-007: a leader whose 2xx answer arrives after a
+     * disable/re-enable cycle must not park it in the new generation's cache
+     * — the answer was earned under the previous enable.
+     *
+     * PRE-FIX THIS IS RED BY DESIGN: the response landed in the fresh cache.
+     */
+    public function test_a_post_disable_leader_cannot_write_the_new_generations_cache(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+
+        $provider = $this->makeFiberProvider([
+            'api.myanimelist.net' => new Response(200, [], '{"id":42,"title":"Stale Answer"}'),
+        ], $counters);
+
+        $leader = $this->runLeaderAcrossDisable($provider, $counters, 'https://api.myanimelist.net/v2/anime/42');
+
+        $this->deliverNextResponse($counters);
+        $leader->resume();
+
+        $this->assertSame(
+            ['id' => 42, 'title' => 'Stale Answer'],
+            $leader->getReturn(),
+            'the seal refuses the cache write, not the answer to the flight\'s own caller'
+        );
+        $this->assertSame([], $this->cacheOf($provider), 'a post-disable leader must not populate the new generation\'s cache');
+    }
+
+    /**
+     * phlix-myanimelist-007: the second guarded write — a 404 answered across
+     * the disable cycle must not tombstone the new generation's negative
+     * cache; the dead-id verdict belongs to the previous enable.
+     *
+     * PRE-FIX THIS IS RED BY DESIGN: the tombstone parked at now + 60s.
+     */
+    public function test_a_post_disable_leader_cannot_park_a_tombstone_in_the_new_generation(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+
+        $provider = $this->makeFiberProvider([
+            'api.myanimelist.net' => new Response(404, [], '{"error":"not_found"}'),
+        ], $counters);
+
+        $leader = $this->runLeaderAcrossDisable($provider, $counters, 'https://api.myanimelist.net/v2/anime/999999');
+
+        $this->deliverNextResponse($counters);
+        $leader->resume();
+
+        $this->assertNull($leader->getReturn());
+        $this->assertSame(
+            [],
+            $this->readTransportProp($provider, 'negativeCache'),
+            'a 404 answered across the disable cycle must not tombstone the new generation'
+        );
+    }
+
+    /**
+     * phlix-myanimelist-007: the third guarded write — a 429 answered across
+     * the disable cycle must not record its Retry-After back-off into the new
+     * generation's limiter; a stale deadline must never pace fresh lookups.
+     *
+     * PRE-FIX THIS IS RED BY DESIGN: retryAfterUntil became 1_760_000_002.0.
+     */
+    public function test_a_post_disable_leader_cannot_record_retry_after_into_the_new_generation(): void
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+
+        $provider = $this->makeFiberProvider([
+            'api.myanimelist.net' => new Response(429, ['Retry-After' => '2'], '{"error":"throttled"}'),
+        ], $counters);
+
+        $leader = $this->runLeaderAcrossDisable($provider, $counters, 'https://api.myanimelist.net/v2/anime/7');
+
+        $this->deliverNextResponse($counters);
+        $leader->resume();
+
+        $this->assertNull($leader->getReturn());
+        $this->assertSame(
+            0.0,
+            $this->readTransportProp($provider, 'retryAfterUntil'),
+            'a 429 answered across the disable cycle must not pace the new generation\'s limiter'
+        );
+    }
 }

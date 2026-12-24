@@ -308,6 +308,24 @@ final class MyanimelistTransport
     private array $inFlight = [];
 
     /**
+     * Enable-generation counter — the disable/re-enable seal (S-mal-005,
+     * phlix-myanimelist-006/-007).
+     *
+     * Bumped by {@see dropState()} on every disable. A {@see httpGetJson()}
+     * leader stamps this counter at flight registration and carries the
+     * stamp through its response handling: every write the flight can make
+     * into per-enable state — its finally-unset in the in-flight map, the
+     * positive cache entry, the 404 tombstone, the Retry-After back-off —
+     * is refused once the stamp no longer matches the live generation. A
+     * leader that was in flight across a disable/re-enable cycle can then
+     * neither kill the new enable's re-registered flight for its URL nor
+     * leak its stale answer into the fresh generation's cache. Under the
+     * cooperative regime the bump and the clears inside dropState() are one
+     * atomic window, so the counter needs no locking.
+     */
+    private int $generation = 0;
+
+    /**
      * Monotonic clock used for ALL measured intervals: rate-limit windows,
      * Retry-After back-off deadlines, cache-freshness ages and the
      * cooperative-wait bound.
@@ -456,6 +474,15 @@ final class MyanimelistTransport
      */
     public function dropState(): void
     {
+        // S-mal-005 (phlix-myanimelist-006/-007): bump the enable generation
+        // FIRST. Every in-flight leader stamped the counter at flight
+        // registration, so from this instant its finally-unset and its three
+        // state writes (cache, tombstone, Retry-After) are refused. The bump
+        // and the clears below are one synchronous window — under the
+        // cooperative regime no leader can observe a new generation holding
+        // old state, or an old generation observing cleared state.
+        $this->generation++;
+
         $this->cache = [];
         // phlix-myanimelist-023: tombstones die with the positive cache — a
         // re-enable must not inherit negative results earned under the
@@ -666,6 +693,11 @@ final class MyanimelistTransport
             // two callers hit the transport for one URL at once.
         }
 
+        // S-mal-005: stamp the flight with the live generation, synchronously
+        // with the registration, so a disable/re-enable cycle crossing the
+        // rest of this flight seals its finally-unset and its response writes
+        // against the new generation's state.
+        $flightGeneration = $this->generation;
         $this->inFlight[$cacheKey] = true;
         try {
             $this->enforceRateLimit();
@@ -688,9 +720,15 @@ final class MyanimelistTransport
                 return null;
             }
 
-            return $this->handleResponseObject($cacheKey, $response);
+            return $this->handleResponseObject($cacheKey, $response, $flightGeneration);
         } finally {
-            unset($this->inFlight[$cacheKey]);
+            // S-mal-005 (phlix-myanimelist-006): a stale leader must leave
+            // the new generation's re-registered flight for its own leader
+            // to clear — unsetting it here would strand the fresh flight's
+            // waiters and double-book the transport.
+            if ($this->generation === $flightGeneration) {
+                unset($this->inFlight[$cacheKey]);
+            }
         }
     }
 
@@ -745,6 +783,17 @@ final class MyanimelistTransport
         }
 
         return ['hit' => false, 'value' => null];
+    }
+
+    /**
+     * True when a flight's generation stamp no longer matches the live enable
+     * generation (S-mal-005): the flight crossed a disable/re-enable cycle and
+     * must not touch per-enable state any more. A null stamp means the call is
+     * not tied to a registered flight (direct seam use) and is never sealed.
+     */
+    private function sealed(?int $flightGeneration): bool
+    {
+        return $flightGeneration !== null && $flightGeneration !== $this->generation;
     }
 
     /**
@@ -1063,11 +1112,15 @@ final class MyanimelistTransport
      *
      * @param string    $cacheKey  In-memory cache key (md5 of URL).
      * @param Response  $response  Workerman HTTP Response object.
+     * @param ?int      $flightGeneration  Enable generation stamped at the
+     *     caller's flight registration (S-mal-005); once sealed, the response
+     *     is still served to this caller but writes no per-enable state.
+     *     Null (a direct, flight-less call) is never sealed.
      *
      * @return array<string, mixed>|null Decoded JSON object on a cacheable 2xx,
      *     null otherwise.
      */
-    public function handleResponseObject(string $cacheKey, Response $response): ?array
+    public function handleResponseObject(string $cacheKey, Response $response, ?int $flightGeneration = null): ?array
     {
         $status = $response->getStatusCode();
 
@@ -1089,7 +1142,7 @@ final class MyanimelistTransport
             }
 
             if ($status === 429 || $status === 503) {
-                $this->recordRetryAfterFromResponse($response);
+                $this->recordRetryAfterFromResponse($response, $flightGeneration);
             }
 
             // phlix-myanimelist-023: a 404 parks a short negative-cache
@@ -1098,7 +1151,7 @@ final class MyanimelistTransport
             // $negativeCache): 404 only — Retry-After already paces 429/503,
             // and 401/403 stay unbudgeted so an auth repair takes effect
             // immediately.
-            if ($status === 404) {
+            if ($status === 404 && !$this->sealed($flightGeneration)) {
                 $this->negativeCache[$cacheKey] = ($this->clock)() + self::NEGATIVE_CACHE_TTL_SEC;
 
                 // Fixed-size stamps; FIFO order is enough to police the cap.
@@ -1192,15 +1245,20 @@ final class MyanimelistTransport
             return $decoded;
         }
 
-        $this->cache[$cacheKey] = [$decoded, ($this->clock)()];
+        // S-mal-005 (phlix-myanimelist-007): a sealed flight serves its answer
+        // but never parks it — the response was earned under a previous
+        // enable and must not populate the fresh generation's cache.
+        if (!$this->sealed($flightGeneration)) {
+            $this->cache[$cacheKey] = [$decoded, ($this->clock)()];
 
-        // Cap the cache: PHP arrays preserve insertion order, and fresh reads
-        // re-insert the hit entry (phlix-myanimelist-024), so the first key is
-        // the least-recently-USED entry and this evicts true LRU order.
-        if (count($this->cache) > self::CACHE_MAX_ENTRIES) {
-            $oldest = array_key_first($this->cache);
-            if ($oldest !== null) {
-                unset($this->cache[$oldest]);
+            // Cap the cache: PHP arrays preserve insertion order, and fresh reads
+            // re-insert the hit entry (phlix-myanimelist-024), so the first key is
+            // the least-recently-USED entry and this evicts true LRU order.
+            if (count($this->cache) > self::CACHE_MAX_ENTRIES) {
+                $oldest = array_key_first($this->cache);
+                if ($oldest !== null) {
+                    unset($this->cache[$oldest]);
+                }
             }
         }
 
@@ -1422,10 +1480,13 @@ final class MyanimelistTransport
      * a resident worker for an arbitrary duration.
      *
      * @param Response $response Workerman HTTP Response object.
+     * @param ?int     $flightGeneration  Enable generation stamped at the
+     *     caller's flight registration (S-mal-005); a sealed flight records no
+     *     back-off. Null (a direct, flight-less call) is never sealed.
      *
      * @return void
      */
-    public function recordRetryAfterFromResponse(Response $response): void
+    public function recordRetryAfterFromResponse(Response $response, ?int $flightGeneration = null): void
     {
         $delaySeconds = self::RATE_LIMIT_INTERVAL_SEC;
 
@@ -1470,6 +1531,13 @@ final class MyanimelistTransport
                     }
                 }
             }
+        }
+
+        // S-mal-005 (phlix-myanimelist-007): the back-off is per-enable state
+        // — a 429 answered across a disable/re-enable cycle must not pace the
+        // new generation's limiter with a deadline earned under the old one.
+        if ($this->sealed($flightGeneration)) {
+            return;
         }
 
         $until = ($this->clock)() + $delaySeconds;

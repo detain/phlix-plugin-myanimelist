@@ -54,14 +54,36 @@ final class MyanimelistTransport
      * 1. Pool-level read timeout: the client constructor passes it to
      *    workerman/http-client's ConnectionPool, whose periodic sweep closes
      *    any in-use connection idle on a response for longer than this and
-     *    fails it with a 'read ... timeout' error. REAL enforcement.
+     *    fails it with a 'read ... timeout' error. REAL enforcement — on the
+     *    VENDOR'S clock, not this one. Every pool stamp is wall-clock
+     *    `time()` (`ConnectionPool.php:91` request_time, `:111` idle_time,
+     *    `:149` the sweep's own reading, `:256` connect_time) while this
+     *    class times every interval on `hrtime()` (the constructor's
+     *    monotonic base), so the two clocks coexist and this plugin's timing
+     *    law does not reach the pool: an NTP correction or a manual step
+     *    ages live connections early or keeps dead ones past their budget,
+     *    and a backward step can stall the sweep's age tests outright
+     *    (myanimelist-026).
      * 2. Monotonic deadline: {@see requestAndWait()} bounds its cooperative
      *    wait at this value plus one second of grace, measured on the
      *    monotonic clock so a wall-clock step can neither stretch nor
-     *    collapse the bound. REAL enforcement.
+     *    collapse the bound. REAL enforcement — of the WAIT only. The bound
+     *    starts where its expression is evaluated, which is AFTER
+     *    `Client::request()` has returned: a cold-address request runs
+     *    `ConnectionPool::create()` → `AsyncTcpConnection::connect()` →
+     *    `stream_socket_client()` synchronously inside that call, and name
+     *    resolution happens there, outside this envelope — see
+     *    {@see self::HTTP_CONNECT_TIMEOUT_SEC} for the leg it does not cover
+     *    either. The envelope is therefore a FLOOR on worst-case latency,
+     *    not a ceiling on total request time (myanimelist-015).
      * 3. Per-request `timeout` option on the request array: INERT — the
      *    vendored Request never reads it; only ConnectionPool consults the
      *    pool-level copy. Kept as declarative documentation of intent.
+     *
+     * Expiry ABANDONS, it never CANCELS: this vendor line has no cancel API,
+     * so a lookup that runs the envelope out has already billed its limiter
+     * slot and already spent the upstream call — the abandonment arm of
+     * {@see requestAndWait()} states what that costs (myanimelist-025).
      */
     private const HTTP_TIMEOUT_SEC = 10;
 
@@ -74,6 +96,29 @@ final class MyanimelistTransport
      * given up. The constructor passes this tighter value so the pool's
      * sweep fails a stuck connection attempt ('connect ... timeout') inside
      * our own budget. REAL enforcement (ConnectionPool reads the option).
+     *
+     * The honest reach of that bound (myanimelist-015): it ages the
+     * CONNECTING state, and it starts late. `ConnectionPool::create()` calls
+     * `$connection->connect()` and stamps `connect_time` only AFTER that
+     * returns (`ConnectionPool.php:255-256`), and `connect()` runs
+     * `openSocket()` — a single `stream_socket_client()` call handed the
+     * HOST (`AsyncTcpConnection.php:336`/`:339`) in which PHP's resolver
+     * turns the name into an address. Resolution is bounded by the system
+     * resolver's patience, not by this constant, and not by
+     * {@see self::HTTP_TIMEOUT_SEC} either, since the plugin's deadline
+     * expression is evaluated after the call returns. Under the Swoole hooks
+     * the lookup yields to other coroutines instead of parking the worker,
+     * but it still sits in FRONT of this call's budget: total latency is
+     * resolution plus envelope, which is the floor assumption named on that
+     * constant.
+     *
+     * First-address posture: one `stream_socket_client()` per connection,
+     * and PHP dials the FIRST address the resolver returns — no
+     * happy-eyeballs, no retry of a second A/AAAA record on failure. A stale
+     * AAAA behind a host with no v6 route burns the whole connect budget
+     * before v4 is ever attempted; the failure surfaces as a transport error
+     * and the lookup answers no-result, and the next lookup resolves and
+     * dials first-address again.
      */
     private const HTTP_CONNECT_TIMEOUT_SEC = 5;
 
@@ -645,6 +690,12 @@ final class MyanimelistTransport
      * `keepalive_timeout` (vendor default 15 s; this plugin does not set it)
      * or in-flight past `connect_timeout` / `timeout`
      * ({@see self::HTTP_CONNECT_TIMEOUT_SEC}, {@see self::HTTP_TIMEOUT_SEC}).
+     * Those tests subtract one wall-clock `time()` stamp from another
+     * (`ConnectionPool.php:111`, read at `:149` and compared at `:157`,
+     * `:174`, `:190`), so the drain runs on the vendor's clock: a backward
+     * step holds a pool open past its stated life and a forward step
+     * retires it early, whatever this class's hrtime base says
+     * (myanimelist-026).
      *
      * So a disable is a reference drop, not a release. A re-enable inside
      * that drain window runs two pools and two 1 Hz sweeps at once, and a
@@ -811,7 +862,13 @@ final class MyanimelistTransport
      * response so concurrent lookups of one URL cost a single limiter slot
      * and a single round trip (phlix-myanimelist-005/-050); a follower whose
      * leader parked no answer (failure / over-cap uncached) takes a fresh
-     * flight, and a leader bound-exceeded await answers no-result. The
+     * flight, and a leader bound-exceeded await answers no-result. What the
+     * map buys is COALESCING, not immunity from re-spend: an await that
+     * reaches its bound abandons a leader whose request is already on the
+     * wire, so the quota is spent, the leader's late response still caches,
+     * and a fresh flight taken afterwards re-issues over a round trip the
+     * plugin has already paid for (myanimelist-025 — the abandonment arm of
+     * {@see requestAndWait()} carries the mechanism). The
      * limiter leg itself can now refuse the leader too (S-mal-013): a park
      * that would overrun the request's deadline envelope defers to null
      * ('deferred by back-off', phlix-myanimelist-017), a caller waking into
@@ -1200,6 +1257,35 @@ final class MyanimelistTransport
      * fallback, whose hook-yielded tick is the poll pattern the
      * phlix-server/CLAUDE.md sanctions.
      *
+     * ## What the deadline does NOT do (myanimelist-025/-027)
+     *
+     * The fallback loop's bound limits THIS caller's waiting, not the
+     * request. Expiry returns null while the exchange is still live: the
+     * limiter slot was billed before the call (httpGetJson's order of legs),
+     * the request bytes are already on the wire so MAL's quota is spent, and
+     * nothing on this vendor line pulls a sent flight back — the
+     * success/error callbacks stay attached, so a response that lands late
+     * still runs its handler, still recycles its connection, and (for a
+     * leader) still writes its body to whoever is left listening. An
+     * abandoned lookup is a paid-for no-result, and repeated abandonment
+     * re-pays for the same fetch.
+     *
+     * The recycled connection is the sharper edge. `Client`'s success arm
+     * routes through `ConnectionPool::recycle()`, which re-idles any
+     * ESTABLISHED socket with no trace that its previous exchange was
+     * abandoned (`ConnectionPool.php:109-114`); neither the vendor nor this
+     * plugin has a "retire this one" hook. What stands between those idle
+     * bytes and the next caller is only that recycle nulls `onMessage`:
+     * bytes arriving after that take the protocol-less arm of `baseRead`
+     * (`TcpConnection.php:852`), where invoking the null handler throws, the
+     * throw is routed through the PREVIOUS request's still-attached
+     * `errorHandler` — recycle clears the six `on*` properties but not that
+     * one — and the buffer is then discarded. So leftovers are usually
+     * dropped rather than bled, but they are dropped by an accident of
+     * handler lifetime belonging to a different request, not by design: the
+     * window myanimelist-027 records stays open, and closing it properly is
+     * vendor-side work.
+     *
      * @param string $url Full URL to request; must target
      *     {@see self::API_HOST} over 443-or-default https or the call is
      *     refused.
@@ -1244,6 +1330,16 @@ final class MyanimelistTransport
         $headers = [
             self::CLIENT_ID_HEADER => $this->clientId,
             'Accept' => 'application/json',
+            // No Accept-Encoding on this line, deliberately
+            // (myanimelist-031): the vendor's built-in set is User-Agent +
+            // Connection only (`Request.php:97-98`) and it ships no decoder,
+            // so nothing here could inflate a `Content-Encoding: gzip` answer
+            // — asking would hand the parser bytes it cannot read. Bodies
+            // arrive UNCOMPRESSED: MAL search pages give up roughly 4x of
+            // wire weight, a cost paid in latency and bandwidth, and the
+            // honest flip side is that MAX_RESPONSE_BYTES and the per-entry
+            // retained bound police raw bytes with no decompression ratio to
+            // reason about.
             // Attribution replaces the vendor's default `workerman/http-client`
             // stamp: Request::end() applies these headers over the built-in
             // set key-by-key, so this User-Agent wins on the wire.
@@ -1261,7 +1357,7 @@ final class MyanimelistTransport
             // bounds the native await. The same constant names all three (see its
             // docblock); keeping it here documents intent at the call site.
             'timeout' => self::HTTP_TIMEOUT_SEC,
-            // Redirects are REFUSED outright: the vendored client (v3.1.3)
+            // Redirects are REFUSED outright: the vendored client (v3.1.4)
             // defaults to following up to 5, and Request::redirect() re-issues
             // the SAME options — our `headers` with X-MAL-CLIENT-ID included —
             // against whatever Location the server names, cross-origin
@@ -1338,6 +1434,15 @@ final class MyanimelistTransport
         // measurement of elapsed time even across NTP corrections or manual
         // wall-clock steps (a backward step must not extend the wait, a forward
         // step must not cut it short).
+        //
+        // Two honest limits on this envelope. It starts HERE, after
+        // `request()` returned, so any name resolution the cold-address
+        // connect performed inside that call sits in FRONT of it — total
+        // latency is resolution plus envelope (myanimelist-015, the floor
+        // assumption on the constant). And expiry abandons rather than
+        // cancels: the flight keeps running, the quota stays spent, and the
+        // late response still recycles its connection into the idle pool
+        // (myanimelist-025/-027 — this method's docblock carries both).
         $deadline = ($this->clock)() + self::HTTP_TIMEOUT_SEC + 1.0;
         while (!$state['done'] && ($this->clock)() < $deadline) {
             ($this->waitTick)();
@@ -1724,7 +1829,14 @@ final class MyanimelistTransport
             // Pool-level options consumed by ConnectionPool's periodic sweep:
             // `timeout` bounds an in-use connection awaiting its response,
             // `connect_timeout` bounds the handshake itself (vendor default 30s
-            // would outlive our deadline — see the constant).
+            // would outlive our deadline — see the constant). Both are aged on
+            // the vendor's WALL clock (`time()` at ConnectionPool.php:91, read
+            // at :149) while every plugin-side interval reads hrtime, at one
+            // second's granularity: a clock step shifts pool aging without
+            // touching the deadline arithmetic (myanimelist-026).
+            // `keepalive_timeout` is left at the vendor's 15 s on purpose —
+            // idle reuse is what this pool exists for; see the abandonment
+            // arm of requestAndWait() for what that reuse carries.
             'timeout' => self::HTTP_TIMEOUT_SEC,
             'connect_timeout' => self::HTTP_CONNECT_TIMEOUT_SEC,
             'context' => self::tlsContext($this->tlsVerifyOn(), $this->caBundle),
@@ -1749,7 +1861,7 @@ final class MyanimelistTransport
     /**
      * Build the complete `ssl` stream context for pooled HTTPS connections.
      *
-     * workerman/http-client v3.1.3 ConnectionPool::create() defaults to
+     * workerman/http-client v3.1.4 ConnectionPool::create() defaults to
      * `verify_peer => false, verify_peer_name => false, allow_self_signed =>
      * true` and SHALLOW-merges a client-constructor `context` over those
      * defaults, so the whole `ssl` section must be stated explicitly — a

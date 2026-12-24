@@ -692,7 +692,7 @@ final class MyanimelistTransport
      * ({@see self::HTTP_CONNECT_TIMEOUT_SEC}, {@see self::HTTP_TIMEOUT_SEC}).
      * Those tests subtract one wall-clock `time()` stamp from another
      * (`ConnectionPool.php:111`, read at `:149` and compared at `:157`,
-     * `:174`, `:190`), so the drain runs on the vendor's clock: a backward
+     * `:175`, `:191`), so the drain runs on the vendor's clock: a backward
      * step holds a pool open past its stated life and a forward step
      * retires it early, whatever this class's hrtime base says
      * (myanimelist-026).
@@ -865,10 +865,11 @@ final class MyanimelistTransport
      * flight, and a leader bound-exceeded await answers no-result. What the
      * map buys is COALESCING, not immunity from re-spend: an await that
      * reaches its bound abandons a leader whose request is already on the
-     * wire, so the quota is spent, the leader's late response still caches,
-     * and a fresh flight taken afterwards re-issues over a round trip the
-     * plugin has already paid for (myanimelist-025 — the abandonment arm of
-     * {@see requestAndWait()} carries the mechanism). The
+     * wire, so the quota is spent, the leader's late response runs its
+     * handler and recycles its connection but caches nothing, and the next
+     * lookup re-issues over a round trip the plugin has already paid for
+     * (myanimelist-025 — the abandonment arm of {@see requestAndWait()}
+     * carries the mechanism). The
      * limiter leg itself can now refuse the leader too (S-mal-013): a park
      * that would overrun the request's deadline envelope defers to null
      * ('deferred by back-off', phlix-myanimelist-017), a caller waking into
@@ -1265,10 +1266,13 @@ final class MyanimelistTransport
      * the request bytes are already on the wire so MAL's quota is spent, and
      * nothing on this vendor line pulls a sent flight back — the
      * success/error callbacks stay attached, so a response that lands late
-     * still runs its handler, still recycles its connection, and (for a
-     * leader) still writes its body to whoever is left listening. An
-     * abandoned lookup is a paid-for no-result, and repeated abandonment
-     * re-pays for the same fetch.
+     * still runs its handler and still recycles its connection — but (for a
+     * leader) it caches nothing: the success closure writes
+     * $state['response'] into the abandoned by-ref array, which no code
+     * reads after this return, and httpGetJson has already answered
+     * no-result before handleResponseObject, the sole response-cache
+     * writer. An abandoned lookup is a paid-for no-result, and repeated
+     * abandonment re-pays for the same fetch.
      *
      * The recycled connection is the sharper edge. `Client`'s success arm
      * routes through `ConnectionPool::recycle()`, which re-idles any

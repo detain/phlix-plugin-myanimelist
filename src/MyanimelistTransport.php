@@ -122,8 +122,11 @@ final class MyanimelistTransport
      * event into 5-minute stalls. The leader's park is capped to the same
      * envelope a request itself is given — {@see HTTP_TIMEOUT_SEC} plus the
      * 1 s grace {@see awaitFlight()} allows a joiner. Past the cap the
-     * lookup answers null, logged as 'deferred by back-off', and the slot
-     * reservation stands for whoever comes after the window.
+     * lookup answers null, logged as 'deferred by back-off'; the deferring
+     * lookup releases its own unissued reservation (r1: keeping it billed
+     * an interval per miss and compounded the lockout without bound),
+     * while the recorded deadline survives to gate whoever comes after
+     * the window.
      */
     private const RATE_LIMIT_MAX_INLINE_PARK_SEC = self::HTTP_TIMEOUT_SEC + 1.0;
 
@@ -314,6 +317,13 @@ final class MyanimelistTransport
      * Monotonic clock reading (seconds) at which the last API request's
      * reserved slot falls, for rate limiting. Same base as {@see self::$clock};
      * never a wall/epoch value.
+     *
+     * Only a caller that parks or issues publishes here: a lookup deferred
+     * by the bounded-park or degradation arms releases its own reservation
+     * instead of compounding owed pacing for a request that never happens
+     * (S-mal-013 r1). Every published slot therefore corresponds to a
+     * caller that issued or actually ran a park — the pacing ledger can no
+     * longer run ahead of the clock without bound.
      */
     private float $lastRequestTimestamp = 0.0;
 
@@ -1846,10 +1856,12 @@ final class MyanimelistTransport
      *
      * 1. Bounded park (017): when $maxParkSec is given, a required wait
      *    that would overrun that budget is NOT partially slept — the
-     *    caller defers immediately (false), keeping the reservation and the
-     *    deadline intact for whoever comes after the window. The leader leg
-     *    passes the request's deadline envelope, so one recorded 429 can no
-     *    longer stall every distinct miss for its full length.
+     *    caller defers immediately (false). Its own reservation is
+     *    released (it never issues, so it owes no pacing) while the
+     *    recorded deadline survives to gate whoever comes after the
+     *    window. The leader leg passes the request's deadline envelope, so
+     *    one recorded 429 can no longer stall every distinct miss for its
+     *    full length.
      * 2. Wake re-check (016): after each park the recorded deadline is
      *    re-read; a NEWER back-off (one recorded while this caller slept)
      *    re-anchors the slot and re-parks against it — bounded by
@@ -1863,12 +1875,23 @@ final class MyanimelistTransport
      *    refused until a park actually runs — any successful sleep resets
      *    the streak, so a transient thrower (teardown race) self-heals.
      *
+     * Reservation accounting (S-mal-013 r1): a caller's slot is published
+     * only at a park it actually begins or when it hands the issue to the
+     * transport. A caller that defers or is refused releases its own
+     * reservation instead — it never issues, so it owes no pacing — while
+     * any recorded Retry-After window it saw survives to gate whoever comes
+     * next. A deferred lookup that kept its reservation would add a second
+     * of owed pacing per miss, and sustained arrivals would compound that
+     * debt without bound, locking the pipeline out far past the window the
+     * server named: the 017 stall turned traffic-scaled.
+     *
      * @param ?float $maxParkSec Inline-park budget in seconds; null (the
      *     reflection-pinned seam default) parks without a budget cap.
      *
      * @return bool true = this caller may issue (slot reserved and slept
      *     out); false = deferred by back-off or limiter degraded — the
-     *     caller must answer no-result without touching the transport.
+     *     caller must answer no-result without touching the transport
+     *     (its own reservation is released, the recorded window is not).
      */
     public function enforceRateLimit(?float $maxParkSec = null): bool
     {
@@ -1877,9 +1900,17 @@ final class MyanimelistTransport
         // Retry-After deadline — all terms are readings on the monotonic
         // base, so they remain comparable across any clock step. Publishing
         // it synchronously means a concurrent caller entering while we sleep
-        // computes its own slot after ours.
+        // computes its own slot after ours. The defer arms below then undo
+        // THIS caller's publication (S-mal-013 r1): a lookup that never
+        // issues owes no pacing, and a published slot left standing per
+        // deferral billed an interval for a request that never happened —
+        // sustained traffic compounded that debt without bound. The undo is
+        // guarded to the case where no later caller has pushed the ledger
+        // past this slot, so a release can never rewind a reservation some
+        // other caller is already queueing behind.
         $observedDeadline = $this->retryAfterUntil;
-        $next = max(($this->clock)(), $this->lastRequestTimestamp + self::RATE_LIMIT_INTERVAL_SEC, $observedDeadline);
+        $prev = $this->lastRequestTimestamp;
+        $next = max(($this->clock)(), $prev + self::RATE_LIMIT_INTERVAL_SEC, $observedDeadline);
         $this->lastRequestTimestamp = $next;
 
         // Arms 1 + 2: bounded park with wake re-check. Each round re-reads
@@ -1894,17 +1925,37 @@ final class MyanimelistTransport
                 break;
             }
 
-            // Arm 1: the window does not close inside this caller's
+            // Arm 1: the owed wait does not fit inside this caller's
             // envelope. Do not burn the budget on a park that ends in the
-            // same no-result answer — defer at once. The reservation
-            // stands (pacing law for the next caller) and the deadline is
+            // same no-result answer — defer at once, releasing this
+            // caller's own (unissued) reservation. The pacing billed by
+            // requests that DID run is untouched, and the deadline is
             // deliberately NOT cleared: this caller never waited it out.
             if ($maxParkSec !== null && $budgetSpent + $wait > $maxParkSec) {
-                $this->log()?->debug('MAL lookup deferred by back-off: recorded window outlasts the request deadline envelope');
+                $this->releaseOwnReservation($prev, $next);
+                // Name the diagnosis honestly: the owed wait is
+                // max(now, last+1, deadline), so plain inter-request queue
+                // depth trips this arm with no back-off in force — the
+                // message must not blame a "recorded window" for it
+                // (S-mal-013 r1).
+                $now = ($this->clock)();
+                $liveDeadline = $this->retryAfterUntil;
+                $this->log()?->debug(
+                    'MAL lookup deferred by back-off: owed pacing ' . \number_format($wait, 3) . 's exceeds the '
+                    . \number_format($maxParkSec, 3) . 's request deadline envelope ('
+                    . ($liveDeadline > $now
+                        ? 'Retry-After window open for a further ' . \number_format($liveDeadline - $now, 3) . 's'
+                        : 'no recorded Retry-After window in force')
+                    . ')'
+                );
 
                 return false;
             }
 
+            // (The slot was already published synchronously at entry,
+            // before any yield; a park that runs — even one whose sleep
+            // throws and is contained — leaves that publication standing:
+            // the wait was real and this caller does issue.)
             try {
                 ($this->timerSleep)($wait);
                 // Arm 3: a park that actually ran proves the timer alive.
@@ -1917,6 +1968,11 @@ final class MyanimelistTransport
                 $this->log()?->debug('MAL rate-limit sleep failed: ' . self::scrubForLog($e->getMessage()));
 
                 if ($this->rateLimitSleepFailures >= self::RATE_LIMIT_MAX_SLEEP_FAILURES) {
+                    // This caller issues nowhere, so it releases its own
+                    // slot back (r1: a refused lookup must not keep billing
+                    // pacing for a request that never happens). The
+                    // recorded deadline still gates whoever comes next.
+                    $this->releaseOwnReservation($prev, $next);
                     $this->log()?->debug('MAL rate limiter degraded: refusing request after ' . $this->rateLimitSleepFailures . ' consecutive rate-limit sleep failures');
 
                     return false;
@@ -1934,7 +1990,16 @@ final class MyanimelistTransport
                 if ($rounds >= self::RATE_LIMIT_MAX_PARK_ROUNDS) {
                     // The window keeps advancing under us past the round
                     // bound — same honest answer as the budget arm rather
-                    // than an unpaced issue.
+                    // than an unpaced issue. The parks that ran are billed
+                    // (this caller's publication stands), but its own slot
+                    // must not run ahead of the window it is deferring to:
+                    // clamp it down to the deadline — guarded to this
+                    // caller's own publication, so a later caller's queue
+                    // is never rewound (defensive: the re-anchor law
+                    // normally leaves the slot at or under the window edge).
+                    if ($this->lastRequestTimestamp === $next && $next > $currentDeadline) {
+                        $this->lastRequestTimestamp = $currentDeadline;
+                    }
                     $this->log()?->debug('MAL lookup deferred by back-off: window re-opened past the bounded park limit');
 
                     return false;
@@ -1942,7 +2007,12 @@ final class MyanimelistTransport
 
                 $observedDeadline = $currentDeadline;
                 $next = max($next, $currentDeadline);
-                $this->lastRequestTimestamp = $next;
+                // Monotonic publish: a re-anchor may push the ledger
+                // forward, never rewind a slot a later caller already
+                // queued behind.
+                if ($next > $this->lastRequestTimestamp) {
+                    $this->lastRequestTimestamp = $next;
+                }
                 $rounds++;
 
                 continue;
@@ -1959,5 +2029,33 @@ final class MyanimelistTransport
         }
 
         return true;
+    }
+
+    /**
+     * Undo this caller's own limiter reservation on a defer/refusal return
+     * (S-mal-013 r1).
+     *
+     * A lookup that answers no-result without touching the transport never
+     * consumes pacing, so it must not leave an interval billed against the
+     * next caller: N deferred misses would otherwise add N seconds of owed
+     * pacing and the lockout would outlive the window the server named,
+     * traffic-scaled.
+     *
+     * The release is guarded to the case where the ledger still sits at
+     * exactly this caller's slot: if a concurrent caller entered while we
+     * were here and published a later slot, that caller is queueing behind
+     * us (and its own release is guarded the same way), so rewinding to
+     * $prev would erase a reservation some real request still owes. In that
+     * case the later slot stands and this caller's own term is subsumed by
+     * it.
+     *
+     * @param float $prev  The ledger as this caller found it on entry.
+     * @param float $mine  The slot this caller published.
+     */
+    private function releaseOwnReservation(float $prev, float $mine): void
+    {
+        if ($this->lastRequestTimestamp === $mine) {
+            $this->lastRequestTimestamp = $prev;
+        }
     }
 }

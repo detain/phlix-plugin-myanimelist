@@ -3568,9 +3568,10 @@ final class MyanimelistTransportTest extends TestCase
      * that outlasts the window answers null — 'deferred by back-off' —
      * instead of parking every distinct miss for the full Retry-After, and
      * the deferral is clean: no park burned on a window the caller will
-     * defer anyway, no request issued, the slot reservation STANDING for
-     * the pacing law, and the deadline surviving for whoever comes after
-     * the window (this caller never waited it out).
+     * defer anyway, no request issued, the deferring caller's OWN slot
+     * reservation RELEASED (r1: it never issues, so it owes no pacing),
+     * and the deadline surviving for whoever comes after the window (this
+     * caller never waited it out).
      */
     public function test_leader_defers_a_back_off_past_the_envelope_without_parking_or_issuing(): void
     {
@@ -3609,6 +3610,19 @@ final class MyanimelistTransportTest extends TestCase
         $provider->setWaitTickForTest(static function (): void {
         });
 
+        $logger = new class extends AbstractLogger {
+            /** @var list<string> */
+            public array $debugs = [];
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                if ((string) $level === 'debug') {
+                    $this->debugs[] = (string) $message;
+                }
+            }
+        };
+        $provider->setLogger($logger);
+
         // 15 s recorded window against the 11 s envelope.
         $until = $ref->getProperty('retryAfterUntil');
         $until->setAccessible(true);
@@ -3618,15 +3632,182 @@ final class MyanimelistTransportTest extends TestCase
 
         $this->assertSame(0, $counters->requests, 'a deferred leader must not touch the transport');
         $this->assertSame([], $sleeps, 'deferral must not burn budget on a park that ends in the same no-result answer');
+        $deferred = array_values(array_filter($logger->debugs, static fn (string $m): bool => \str_starts_with($m, 'MAL lookup deferred by back-off')));
+        $this->assertCount(1, $deferred, "the deferral emits the documented 'deferred by back-off' answer (r1 info: the phrase was pinned only by prose)");
+        $this->assertStringContainsString('15.000s', $deferred[0], 'the owed wait is named in the deferral log');
+        $this->assertStringContainsString('Retry-After window open for a further 15.000s', $deferred[0], 'the in-force window is attributed');
         $this->assertSame(
-            1_015.0,
+            0.0,
             $this->lastRequestTimestampOf($provider),
-            'the slot reservation stands through the deferral — the pacing law is kept for the next caller'
+            'the deferring lookup releases its own reservation — it never issues, so it owes no pacing; '
+                . 'billing an interval per deferred miss is the compounding lockout (S-mal-013 r1)'
         );
         $this->assertSame(
             1_015.0,
             $this->retryAfterUntil($provider),
-            'the deadline survives: this caller never waited it out'
+            'the deadline survives: the recorded window, not the reservation, gates whoever comes next'
+        );
+    }
+
+    /**
+     * S-mal-013 r1 (major): the deferral must not COMPOUND. One recorded
+     * 429 naming the documented maximum (MAX_RETRY_AFTER_SEC = 300 s) plus a
+     * run of distinct misses: every miss defers, and none of them may push
+     * the pacing ledger ahead of the window they are deferring to. Before
+     * the fix each deferred lookup published a slot and returned, so N
+     * misses added N seconds of owed pacing for N requests that never
+     * happened — the ledger ran traffic-scaled ahead of the clock and the
+     * lockout outlived the window the header named by roughly one second
+     * per miss.
+     */
+    public function test_repeated_deferrals_do_not_compound_owed_pacing(): void
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+
+        $counters = new \stdClass();
+        $counters->requests = 0;
+
+        $ok = new Response(200, [], '{"id":1,"title":"Cowboy Bebop"}');
+        $fakeClient = new class ($counters, $ok) extends Client {
+            public function __construct(private \stdClass $counters, private Response $ok)
+            {
+                // Deliberately skip parent::__construct(): the real ctor builds
+                // a ConnectionPool + coroutine Channel that need a running loop.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->counters->requests++;
+                ($options['success'])($this->ok);
+
+                return null;
+            }
+        };
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
+
+        // Clock advances 0.1 s per lookup — arrivals at 10/s, the shape the
+        // r1 repro measured.
+        $now = 1_000.0;
+        $provider->setClockForTest(static function () use (&$now): float {
+            return $now;
+        });
+
+        /** @var list<float> $sleeps */
+        $sleeps = [];
+        $provider->setTimerSleepForTest(static function (float $seconds) use (&$sleeps): void {
+            $sleeps[] = $seconds;
+        });
+        $provider->setWaitTickForTest(static function (): void {
+        });
+
+        // One 429 naming the documented maximum window: 300 s from now.
+        $until = $ref->getProperty('retryAfterUntil');
+        $until->setAccessible(true);
+        $until->setValue($this->transportOf($provider), 1_300.0);
+
+        $distinctMisses = 20;
+        for ($i = 0; $i < $distinctMisses; $i++) {
+            $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/' . (1_000 + $i)));
+            $now += 0.1;
+        }
+
+        $this->assertSame(0, $counters->requests, 'every miss inside the window defers');
+        $this->assertSame([], $sleeps, 'a deferral never burns a park');
+        $this->assertSame(
+            0.0,
+            $this->lastRequestTimestampOf($provider),
+            'the pacing ledger is untouched by ' . $distinctMisses . ' deferred lookups — no compounding debt'
+        );
+        $this->assertSame(1_300.0, $this->retryAfterUntil($provider), 'the recorded window survives all deferrals');
+
+        // The window then closes and traffic quiets: the next real lookup
+        // must be gated only by the WINDOW (which has passed), not by a
+        // backlog of owed intervals. A single fresh 429-shaped arrival
+        // inside the window still defers; past it, the request issues.
+        $until->setValue($this->transportOf($provider), 0.0);
+        $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/2000');
+        $this->assertIsArray($result, 'after the window, one lookup issues immediately — no residual lockout');
+        $this->assertSame(1, $counters->requests);
+    }
+
+    /**
+     * S-mal-013 r1 (minor): arm 1's deferral log must diagnose honestly.
+     * The owed wait is max(now, last+1, deadline), so plain inter-request
+     * queue depth trips the arm with NO back-off in force — the message may
+     * not attribute that to a "recorded window". Pins the emitted text for
+     * both shapes: window in force, and queue depth with no window.
+     */
+    public function test_arm_one_deferral_log_names_the_real_owed_wait_and_window_state(): void
+    {
+        $collect = static function (): \Psr\Log\LoggerInterface {
+            return new class extends AbstractLogger {
+                /** @var list<string> */
+                public array $debugs = [];
+
+                public function log($level, string|\Stringable $message, array $context = []): void
+                {
+                    if ((string) $level === 'debug') {
+                        $this->debugs[] = (string) $message;
+                    }
+                }
+            };
+        };
+
+        // Shape A: a recorded window IS in force and outlasts the envelope.
+        $providerA = $this->makeDriver(['client_id' => 'test-id']);
+        $loggerA = $collect();
+        $providerA->setLogger($loggerA);
+        $providerA->setClockForTest(static fn (): float => 1_000.0);
+        $providerA->setTimerSleepForTest(static function (float $seconds): void {
+        });
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $until = $ref->getProperty('retryAfterUntil');
+        $until->setAccessible(true);
+        $until->setValue($this->transportOf($providerA), 1_030.0);
+
+        $this->assertFalse($this->transportOf($providerA)->enforceRateLimit(11.0), 'a 30 s window outlasts the 11 s envelope');
+        $this->assertNotEmpty($loggerA->debugs);
+        $message = $loggerA->debugs[0];
+        $this->assertStringContainsString('MAL lookup deferred by back-off', $message, 'the documented answer phrase is emitted, not just prose-pinned');
+        $this->assertStringContainsString('owed pacing 30.000s', $message, 'the owed wait is named');
+        $this->assertStringContainsString('11.000s request deadline envelope', $message, 'the budget is named');
+        $this->assertStringContainsString('Retry-After window open for a further 30.000s', $message, 'a window in force is attributed');
+        $this->assertStringNotContainsString('no recorded Retry-After window', $message);
+
+        // Shape B: NO window in force — pure inter-request queue depth past
+        // the envelope. The old message blamed a "recorded window" here.
+        $providerB = $this->makeDriver(['client_id' => 'test-id']);
+        $loggerB = $collect();
+        $providerB->setLogger($loggerB);
+        $providerB->setClockForTest(static fn (): float => 1_000.0);
+        $providerB->setTimerSleepForTest(static function (float $seconds): void {
+        });
+
+        $last = $ref->getProperty('lastRequestTimestamp');
+        $last->setAccessible(true);
+        $last->setValue($this->transportOf($providerB), 1_030.0);
+
+        $this->assertFalse($this->transportOf($providerB)->enforceRateLimit(11.0), 'queue depth alone can exceed the envelope');
+        $message = $loggerB->debugs[0];
+        $this->assertStringContainsString('MAL lookup deferred by back-off', $message);
+        $this->assertStringContainsString('owed pacing 31.000s', $message, 'the wait includes the interval owed from the last reserved slot');
+        $this->assertStringContainsString(
+            'no recorded Retry-After window in force',
+            $message,
+            'the diagnosis must not attribute a queue-depth deferral to a recorded window (r1 minor)'
+        );
+        // And the release is guarded: shape B's queue depth itself is a
+        // published slot that a real caller owes, so the deferred lookup
+        // must leave it standing rather than rewind another's reservation.
+        $this->assertSame(
+            1_030.0,
+            $this->lastRequestTimestampOf($providerB),
+            'the release undoes only this caller\'s own term: the slot already owed by earlier callers stands'
         );
     }
 
@@ -3819,7 +4000,12 @@ final class MyanimelistTransportTest extends TestCase
             $sleeps[] = $seconds;
         });
         $this->assertTrue($provider->enforceRateLimit(), 'a live timer resumes issue — the degradation self-heals');
-        $this->assertSame([5.0], $sleeps, 'the inter-request law still paces from the reservations burned during the outage');
+        $this->assertSame(
+            [3.0],
+            $sleeps,
+            'pacing resumes from the last slot a REAL request owes (the two contained throws did issue, '
+                . 'so their slots stand) — the refused lookups released their own reservations (S-mal-013 r1)'
+        );
 
         // And a fresh streak must be counted before refusal again.
         $provider->setTimerSleepForTest(static function (float $seconds): void {

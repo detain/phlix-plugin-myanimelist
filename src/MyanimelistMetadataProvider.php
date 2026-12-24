@@ -25,6 +25,7 @@ declare(strict_types=1);
 namespace Phlix\Myanimelist;
 
 use Phlix\Shared\Metadata\MetadataSourceInterface;
+use Phlix\Shared\Plugin\ConfigurableInterface;
 use Phlix\Shared\Plugin\LifecycleInterface;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
@@ -90,7 +91,15 @@ use Workerman\Timer;
  *
  * ## Configuration (plugin.json settings)
  *
- * - client_id: MyAnimeList API Client ID (required, secret)
+ * The host loader builds this entry class bare (autowirable constructor)
+ * and delivers the persisted map through {@see self::configure()} before
+ * onEnable() — the vendored ConfigurableInterface intake is the canonical
+ * settings boundary; the positional constructor argument stays accepted as
+ * a compat door and validates identically.
+ *
+ * - client_id: MyAnimeList API Client ID (required, secret; must be a
+ *   printable-ASCII string with no spaces — it is sent verbatim as the
+ *   X-MAL-CLIENT-ID header, so anything else is refused at the boundary)
  * - use_ssl_verification: verify TLS certificates (optional, default true)
  *
  * ## Protocol notes
@@ -109,14 +118,22 @@ use Workerman\Timer;
  * @package Phlix\Myanimelist
  * @since 0.2.0
  */
-class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceInterface
+class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceInterface, ConfigurableInterface
 {
     /**
      * The transport collaborator: HTTP machinery, caches, rate limit, and the
      * coroutine regime rules (phlix-myanimelist-049 decomposition,
      * S-myanimelist-23).
+     *
+     * Null until a settings intake ({@see self::applySettings()}, driven by
+     * the constructor's compat door or {@see self::configure()}) has
+     * validated a client_id and wired it: the credential-bearing
+     * collaborator cannot exist before the credential passes its boundary
+     * rules. A bare, never-configured instance refuses every transport touch
+     * through {@see self::transport()} instead of firing an uncredentialed
+     * request (phlix-myanimelist-045).
      */
-    private MyanimelistTransport $transport;
+    private ?MyanimelistTransport $transport = null;
 
     /**
      * The scoring collaborator: candidate title scoring and page-walk host
@@ -135,9 +152,11 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     public const API_BASE = 'https://api.myanimelist.net/v2';
 
     /**
-     * Minimum query byte length; see findIdByTitle door guard.
+     * Minimum query length in CHARACTERS, enforced with mb_strlen
+     * (phlix-myanimelist-036: the old byte count let a single multi-byte
+     * character through the >= 2 door); see findIdByTitle door guard.
      */
-    private const MIN_QUERY_LENGTH_BYTES = 2;
+    private const MIN_QUERY_LENGTH = 2;
 
     /**
      * Hard decimal-digit cap for accepted MAL ids (phlix-myanimelist-030).
@@ -213,8 +232,10 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      * it was mapped; the transport's own read-time freshness law continues
      * to own the wire TTL, and this memo never serves anything the map-time
      * clock says is older than one TTL. Cleared wholesale by
-     * {@see onDisable()} alongside transport->dropState(), so nothing mapped
-     * under a rotated client_id survives a disable cycle.
+     * {@see onDisable()} alongside transport->dropState(), and by every
+     * settings re-delivery in {@see applySettings()}, so nothing mapped
+     * under a rotated client_id survives a disable cycle or a credential
+     * swap.
      *
      * @var array<string, array{0: array<string, mixed>, 1: float}>
      */
@@ -226,18 +247,100 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?LoggerInterface $logger = null;
 
     /**
-     * Parses and validates the plugin settings at the boundary (the fail-loud
-     * Client-ID rules are documented inline below; the `use_ssl_verification`
-     * coercion table lives on {@see MyanimelistTransport::$verifyTls}),
-     * then wires the collaborators: MyanimelistTransport owns every request,
-     * cache, rate-limit, retry, and coroutine-regime concern; the logger and
-     * time-control seams on this class delegate inward to it.
-     * @param array{client_id: string, use_ssl_verification?: bool} $settings
+     * Autowirable entry constructor (phlix-myanimelist-045, S-mal-008): every
+     * parameter is optional so the host's PSR-11 container can build the
+     * entry class bare; the persisted settings then arrive through
+     * {@see self::configure()} before onEnable(), per the vendored
+     * ConfigurableInterface contract. Passing the settings map positionally
+     * stays accepted as a compat door (legacy callers, the test suite) and
+     * runs the identical boundary validation through the same intake
+     * ({@see self::applySettings()}). Construction performs zero network I/O
+     * on either path; the HTTP client is only built lazily on first request.
+     *
+     * @param array{client_id?: mixed, use_ssl_verification?: mixed}|null $settings
+     *        Settings map at a boundary — the per-key law is documented on
+     *        {@see self::configure()}. Null is the autowire shape (intake
+     *        deferred to configure()); an EMPTY array is not — it is an
+     *        explicit delivery that fails the required-client_id rule exactly
+     *        as before this contract landed.
+     */
+    public function __construct(?array $settings = null)
+    {
+        // The settings-independent collaborators are inert objects; build
+        // them here so every seam has its peer regardless of intake timing.
+        $this->scorer = new MyanimelistScorer(fn (): ?LoggerInterface => $this->logger);
+        $this->mapper = new MyanimelistMapper();
+
+        if ($settings !== null) {
+            $this->applySettings($settings);
+        }
+    }
+
+    /**
+     * Receive the plugin's persisted settings from the host (S-mal-008).
+     *
+     * The loader calls this exactly once, between construction and
+     * onEnable() (phlix-server PluginLoader::applyPersistedSettings). Every
+     * fail-loud Client-ID rule — present but not a string, blank, non-
+     * printable-ASCII — fires here, and the throw surfaces to the operator
+     * as the loader's PluginEnableException carrying this message (the old
+     * settings-constructor fallback swallowed it, phlix-myanimelist-045).
+     * A later re-delivery replaces the transport under the new credential
+     * and drops the final-map memo with it; the shipped host builds a fresh
+     * instance per enable cycle, so re-delivery is the intake's own contract
+     * for hosts/tests that drive it twice on one object.
+     *
+     * @param array{client_id?: mixed, use_ssl_verification?: mixed} $settings
+     *        Raw persisted settings map. The MAP is tolerated in any partial
+     *        or wrongly-typed shape — that is precisely what this boundary
+     *        validates: client_id must arrive as a string (a non-string value
+     *        throws; absent or null throws the required-client_id rule), and
+     *        use_ssl_verification disables verification only when it is
+     *        exactly boolean false — any other value of any type keeps
+     *        verification on (fail-safe; coercion table on
+     *        {@see MyanimelistTransport::$verifyTls}).
+     *
      * @throws \InvalidArgumentException
      */
-    public function __construct(array $settings)
+    public function configure(array $settings): void
     {
-        $clientId = (string) ($settings['client_id'] ?? '');
+        $this->applySettings($settings);
+    }
+
+    /**
+     * The single settings intake behind BOTH boundaries (the constructor's
+     * positional compat door and {@see self::configure()}): parses and
+     * validates the plugin settings at the boundary (the fail-loud Client-ID
+     * rules are documented inline below; the `use_ssl_verification`
+     * coercion table lives on {@see MyanimelistTransport::$verifyTls}),
+     * then wires the credential-bearing transport: MyanimelistTransport owns
+     * every request, cache, rate-limit, retry, and coroutine-regime concern;
+     * the logger and time-control seams on this class delegate inward to it.
+     *
+     * @param array{client_id?: mixed, use_ssl_verification?: mixed} $settings
+     *
+     * @throws \InvalidArgumentException
+     */
+    private function applySettings(array $settings): void
+    {
+        // phlix-myanimelist-010: a non-string delivery (a parsed list, a
+        // YAML number) used to be laundered by the (string) cast into the
+        // literal "Array" — printable ASCII, guard-passing, header-bound.
+        // The type is now a boundary rule like blank and charset: refuse it
+        // here, value-free (client_id is secret material), so a coerced
+        // credential can never reach the wire at all.
+        $rawClientId = $settings['client_id'] ?? null;
+        if ($rawClientId !== null && !is_string($rawClientId)) {
+            throw new \InvalidArgumentException(
+                'MyAnimeList plugin "client_id" setting must be a string; received '
+                . get_debug_type($rawClientId)
+                . '. It is sent verbatim as the X-MAL-CLIENT-ID header, so a '
+                . 'non-string value is refused at the boundary instead of '
+                . 'stringified onto the wire.'
+            );
+        }
+
+        $clientId = $rawClientId ?? '';
         if (trim($clientId) === '') {
             throw new \InvalidArgumentException(
                 'MyAnimeList plugin requires a non-empty "client_id" setting '
@@ -268,13 +371,35 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         // MyanimelistTransport::$verifyTls docblock):
         // strict identity against bool false, so only a genuine boolean
         // disable turns verification off — fail-safe for every other value.
-
-
         $verifyTls = ($settings['use_ssl_verification'] ?? true) !== false;
 
         $this->transport = new MyanimelistTransport($clientId, $verifyTls, fn (): ?LoggerInterface => $this->logger);
-        $this->scorer = new MyanimelistScorer(fn (): ?LoggerInterface => $this->logger);
-        $this->mapper = new MyanimelistMapper();
+
+        // A re-delivery rotates the credential, and the final-map memo is
+        // derived state over the PREVIOUS transport's cached bodies — drop it
+        // here, not only at disable, so no map made under the old Client ID
+        // outlives the swap (the memo's own rotation law, phlix-myanimelist-030).
+        $this->mapMemo = [];
+    }
+
+    /**
+     * The wired transport, or a loud refusal when the entry was used without
+     * its settings ever being delivered — the host contract is construct
+     * bare → configure() → onEnable(), and an instance that skipped intake
+     * has no credential to speak with, so it fails loudly instead of firing
+     * an uncredentialed request (phlix-myanimelist-045).
+     */
+    private function transport(): MyanimelistTransport
+    {
+        if ($this->transport === null) {
+            throw new \LogicException(
+                'MyAnimeList provider used before its settings were delivered: the host must'
+                . ' call configure() (ConfigurableInterface) before onEnable(); this instance'
+                . ' has no validated client_id and issues no MAL request.'
+            );
+        }
+
+        return $this->transport;
     }
     /**
      * Inject an optional PSR-3 logger.
@@ -289,7 +414,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     public function setClockForTest(\Closure $clock): void
     {
-        $this->transport->setClockForTest($clock);
+        $this->transport()->setClockForTest($clock);
     }
     /**
      * Test seam: swaps the rate-limit sleep implementation.
@@ -297,7 +422,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     public function setTimerSleepForTest(\Closure $timerSleep): void
     {
-        $this->transport->setTimerSleepForTest($timerSleep);
+        $this->transport()->setTimerSleepForTest($timerSleep);
     }
     /**
      * Test seam: swaps the flight-await wait tick.
@@ -305,7 +430,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     public function setWaitTickForTest(\Closure $waitTick): void
     {
-        $this->transport->setWaitTickForTest($waitTick);
+        $this->transport()->setWaitTickForTest($waitTick);
     }
     /**
      * Test seam: installs a coroutine-hooks regime probe (resets the memo
@@ -314,7 +439,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     public function setCoroutineHooksProbeForTest(\Closure $probe): void
     {
-        $this->transport->setCoroutineHooksProbeForTest($probe);
+        $this->transport()->setCoroutineHooksProbeForTest($probe);
     }
     /**
      * Test seam: installs the native-coroutine context probe.
@@ -322,7 +447,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     public function setCoroutineContextProbeForTest(\Closure $probe): void
     {
-        $this->transport->setCoroutineContextProbeForTest($probe);
+        $this->transport()->setCoroutineContextProbeForTest($probe);
     }
     /**
      * Enables the provider: clears the disabled latch, re-arms the regime
@@ -337,7 +462,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         // phlix-myanimelist-001: a (re-)enable re-measures the regime and
         // gets a fresh refusal-warning budget — one warning per enable
         // cycle, not one per process lifetime.
-        $this->transport->beginEnableCycle();
+        $this->transport()->beginEnableCycle();
 
         // phlix-myanimelist-003: wire the host logger so the plugin's
         // warning paths actually reach the log.
@@ -533,7 +658,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
             return null;
         }
 
-        if (strlen($trimmed) < self::MIN_QUERY_LENGTH_BYTES) {
+        if (mb_strlen($trimmed, 'UTF-8') < self::MIN_QUERY_LENGTH) {
             // Best-match floor, length half (phlix-myanimelist-011): the
             // mirrored extractAnimeName() guard. A 1-char query can only
             // win by luck against the length-delta scoring bands, so it is
@@ -558,7 +683,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
 
         $trimmed = trim($title);
-        if ($trimmed === '' || strlen($trimmed) < self::MIN_QUERY_LENGTH_BYTES) {
+        if ($trimmed === '' || mb_strlen($trimmed, 'UTF-8') < self::MIN_QUERY_LENGTH) {
             return [];
         }
 
@@ -617,7 +742,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
     {
         $this->disabled = true;
         $this->mapMemo = [];
-        $this->transport->dropState();
+        $this->transport?->dropState();
     }
 
     /**
@@ -697,7 +822,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     protected function httpGetJson(string $url): ?array
     {
-        return $this->transport->httpGetJson($url);
+        return $this->transport()->httpGetJson($url);
     }
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::requestAndWait (S-myanimelist-23).
@@ -706,12 +831,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     protected function requestAndWait(string $url): ?Response
     {
-        return $this->transport->requestAndWait($url);
+        return $this->transport()->requestAndWait($url);
     }
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::getHttpClient (S-myanimelist-23). */
     protected function getHttpClient(): Client
     {
-        return $this->transport->getHttpClient();
+        return $this->transport()->getHttpClient();
     }
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::enforceRateLimit (S-myanimelist-23).
@@ -719,7 +844,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     protected function enforceRateLimit(): void
     {
-        $this->transport->enforceRateLimit();
+        $this->transport()->enforceRateLimit();
     }
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::recordRetryAfterFromResponse (S-myanimelist-23).
@@ -728,12 +853,12 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     protected function recordRetryAfterFromResponse(Response $response): void
     {
-        $this->transport->recordRetryAfterFromResponse($response);
+        $this->transport()->recordRetryAfterFromResponse($response);
     }
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::coroutineHooksActive (S-myanimelist-23). */
     protected function coroutineHooksActive(): bool
     {
-        return $this->transport->coroutineHooksActive();
+        return $this->transport()->coroutineHooksActive();
     }
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistScorer::scoreSearchResults (S-myanimelist-23).
@@ -786,7 +911,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     private function readMemoryAnswer(string $cacheKey): array
     {
-        return $this->transport->readMemoryAnswer($cacheKey);
+        return $this->transport()->readMemoryAnswer($cacheKey);
     }
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::awaitFlight (S-myanimelist-23).
@@ -795,7 +920,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     private function awaitFlight(string $cacheKey): bool
     {
-        return $this->transport->awaitFlight($cacheKey);
+        return $this->transport()->awaitFlight($cacheKey);
     }
     /**
      * @internal Reflection-pinned seam; lives on MyanimelistTransport::handleResponseObject (S-myanimelist-23).
@@ -805,7 +930,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     private function handleResponseObject(string $cacheKey, Response $response): ?array
     {
-        return $this->transport->handleResponseObject($cacheKey, $response);
+        return $this->transport()->handleResponseObject($cacheKey, $response);
     }
     /** @internal Reflection-pinned seam; lives on MyanimelistTransport::detectCoroutineHooks (S-myanimelist-23). */
     private static function detectCoroutineHooks(): bool
@@ -987,7 +1112,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
 
         [$mapped, $storedAt] = $this->mapMemo[$cacheKey];
-        if ($this->transport->now() - $storedAt >= MyanimelistTransport::CACHE_TTL_SEC) {
+        if ($this->transport()->now() - $storedAt >= MyanimelistTransport::CACHE_TTL_SEC) {
             unset($this->mapMemo[$cacheKey]);
 
             return null;
@@ -1005,7 +1130,7 @@ class MyanimelistMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     private function storeMapMemo(string $cacheKey, array $mapped): void
     {
-        $this->mapMemo[$cacheKey] = [$mapped, $this->transport->now()];
+        $this->mapMemo[$cacheKey] = [$mapped, $this->transport()->now()];
 
         // Cap the memo (same bound law as the transport cache): PHP arrays
         // preserve insertion order, so the first key is the oldest entry —

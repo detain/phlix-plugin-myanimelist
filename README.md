@@ -97,12 +97,21 @@ credential walkthrough is *Getting a MyAnimeList Client ID* under Install.
 
 | Setting | Type | Required | Default | Tier | Description |
 |---------|------|----------|---------|------|-------------|
-| `client_id` | string (secret) | **Yes** | — | `standard` | Your MyAnimeList Client ID, sent as the `X-MAL-CLIENT-ID` header. |
+| `client_id` | string (secret) | **Yes** | — | `standard` | Your MyAnimeList Client ID, sent verbatim as the `X-MAL-CLIENT-ID` header. Must be printable ASCII with no spaces (see the validation note below). |
 | `use_ssl_verification` | boolean | No | `true` | `advanced` | Verify TLS certificates when calling the MAL API. |
 
-The plugin validates `client_id` when it is constructed: enabling it with a
-blank or missing Client ID throws immediately at that boundary instead of
-storing the credential and failing later on every request.
+The plugin validates `client_id` at the settings boundary — the host loader
+delivers the persisted map through `configure()` before enabling (and
+legacy callers passing settings to the constructor hit the same rules):
+enabling with a blank or missing Client ID throws immediately instead of
+storing the credential and failing later on every request. A **non-string**
+delivery throws too — an array used to stringify to the literal `"Array"`
+and ride the header as a garbage credential. And because the value is sent
+**verbatim** as the `X-MAL-CLIENT-ID` header, it must be printable ASCII
+with no spaces: a **pasted Client ID with a trailing space is a
+configure-time fatal**, not a silent 401 — the single most likely operator
+mistake, and the one this guard exists to name. CR/LF or other control
+bytes (a header-injection primitive) are refused by the same rule.
 
 ## After enabling
 

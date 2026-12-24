@@ -316,7 +316,7 @@ final class MyanimelistScorer
      * | best score < 580         | null — no confident match.      |
      *
      * The live door is {@see MyanimelistMetadataProvider::findIdByTitle()};
-     * its MIN_QUERY_LENGTH_BYTES floor and this scorer's private
+     * its MIN_QUERY_LENGTH floor and this scorer's private
      * MIN_MATCH_SCORE are the two
      * halves of this floor; 2-char legitimate titles and synonyms (e.g. the
      * "CB" reverse-prefix at 790) sit far above both lines.

@@ -16,6 +16,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use Phlix\Myanimelist\MyanimelistMetadataProvider;
 use Phlix\Myanimelist\MyanimelistTransport;
 use Phlix\Shared\Metadata\MetadataSourceInterface;
+use Phlix\Shared\Plugin\ConfigurableInterface;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 
@@ -152,6 +153,192 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $provider = new MyanimelistMetadataProvider(['client_id' => 'M-a_9!x']);
 
         $this->assertInstanceOf(MyanimelistMetadataProvider::class, $provider);
+    }
+
+    // -------------------------------------------------------------------------
+    // S-mal-008 (phlix-myanimelist-045/-010): autowirable ctor +
+    // ConfigurableInterface::configure() is the canonical intake; a
+    // non-string client_id throws at the boundary instead of coercing
+    // -------------------------------------------------------------------------
+
+    /**
+     * The vendored contract (phlix-shared ConfigurableInterface): the host
+     * builds the entry class through its PSR-11 container, so the
+     * constructor MUST be autowirable — zero required parameters.
+     */
+    public function test_constructor_is_autowirable_and_class_is_configurable(): void
+    {
+        $provider = new MyanimelistMetadataProvider();
+
+        $this->assertInstanceOf(ConfigurableInterface::class, $provider);
+
+        $ctorParams = (new \ReflectionClass(MyanimelistMetadataProvider::class))->getConstructor()?->getParameters() ?? [];
+        foreach ($ctorParams as $param) {
+            $this->assertTrue($param->isOptional(), sprintf('ctor param $%s must be optional for autowiring', $param->getName()));
+        }
+    }
+
+    /**
+     * configure() is the canonical settings intake the host loader drives
+     * (PluginLoader::applyPersistedSettings): a bare-built instance wires
+     * its transport only when the persisted map arrives, and every
+     * fail-loud rule fires there — surfacing to the operator as the
+     * loader's PluginEnableException carrying the plugin's own message
+     * (the settings-constructor fallback used to swallow it).
+     */
+    public function test_configure_delivers_settings_to_a_bare_instance(): void
+    {
+        $provider = new MyanimelistMetadataProvider();
+
+        $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'transport');
+        $prop->setAccessible(true);
+        $this->assertNull($prop->getValue($provider), 'bare construction wires no transport');
+
+        $provider->configure(['client_id' => 'test-id']);
+
+        $this->assertInstanceOf(MyanimelistTransport::class, $this->transportOf($provider));
+    }
+
+    /**
+     * A bare, never-configured instance has no credential to speak with:
+     * every transport touch refuses loudly (LogicException) instead of
+     * firing an uncredentialed request.
+     */
+    public function test_bare_instance_refuses_transport_use_loudly(): void
+    {
+        $provider = new MyanimelistMetadataProvider();
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('before its settings were delivered');
+
+        $provider->findIdByTitle('Hellsing');
+    }
+
+    /**
+     * The blank/required rules run identically at the configure() boundary
+     * as at the legacy positional ctor door.
+     */
+    public function test_configure_throws_on_blank_client_id(): void
+    {
+        $provider = new MyanimelistMetadataProvider();
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('client_id');
+
+        $provider->configure(['client_id' => '   ']);
+    }
+
+    /**
+     * @return array<string, array{mixed}>
+     */
+    public static function nonStringClientIdProvider(): array
+    {
+        return [
+            'list'      => [[['abc']]],
+            'map'       => [[['k' => 'v']]],
+            'int'       => [[42]],
+            'float'     => [[1.5]],
+            'bool'      => [[true]],
+        ];
+    }
+
+    /**
+     * phlix-myanimelist-010: a non-string delivery used to be laundered by
+     * the (string) cast into the literal "Array" — printable ASCII, so it
+     * passed the blank and charset guards and every request carried a
+     * garbage credential indistinguishable from a revoked ID. The type is
+     * now a boundary rule: it throws, and no transport exists to build a
+     * header with — "Array" can never reach the wire.
+     *
+     * @param mixed $clientId
+     */
+    #[DataProvider('nonStringClientIdProvider')]
+    public function test_non_string_client_id_throws_at_the_boundary(mixed $clientId): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('must be a string');
+
+        new MyanimelistMetadataProvider(['client_id' => $clientId]);
+    }
+
+    /**
+     * The headline array arm stated as the acceptance names it: after the
+     * throw, the instance holds no transport at all — there is nothing that
+     * could interpolate a header value, coerced or otherwise.
+     */
+    public function test_array_client_id_leaves_no_transport_behind(): void
+    {
+        try {
+            new MyanimelistMetadataProvider(['client_id' => ['abc', 'def']]);
+            $this->fail('array client_id must throw');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertStringNotContainsString('Array', $e->getMessage(), 'the message names the type, never the coerced value');
+        }
+    }
+
+    /**
+     * A settings re-delivery rotates the credential; the final-map memo is
+     * derived state over the PREVIOUS transport's bodies, so it must not
+     * survive the swap (same law as the onDisable() purge).
+     */
+    public function test_configure_rotation_drops_the_final_map_memo(): void
+    {
+        $provider = new class (['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            protected function httpGetJson(string $url): ?array
+            {
+                return ['id' => 21, 'title' => 'Hellsing', 'main_picture' => ['large' => 'https://cdn.myanimelist.net/images/hellsing.jpg'], 'pictures' => []];
+            }
+        };
+
+        $this->assertNotSame([], $provider->fetchAnimeMetadata(21), 'control: first map populates the memo');
+
+        $memo = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'mapMemo');
+        $memo->setAccessible(true);
+        $this->assertNotSame([], $memo->getValue($provider));
+
+        $provider->configure(['client_id' => 'other-id']);
+
+        $this->assertSame([], $memo->getValue($provider), 'a credential rotation must not keep maps made under the old client_id');
+    }
+
+    // -------------------------------------------------------------------------
+    // S-mal-008 (phlix-myanimelist-036): the query door counts characters
+    // -------------------------------------------------------------------------
+
+    /**
+     * The old byte-count door let a single multi-byte character (e.g. one
+     * Japanese kana: 1 char, 3 bytes) through the >= 2 floor — contrary to
+     * the mb_strlen-normalized score bands it mirrors. The door now counts
+     * characters: one kana is refused before transport, two kana pass it.
+     */
+    public function test_query_door_counts_characters_not_bytes(): void
+    {
+        $provider = new class (['client_id' => 'test-id']) extends MyanimelistMetadataProvider {
+            /** @var array<int, string> */
+            public array $queries = [];
+
+            protected function httpGetJson(string $url): ?array
+            {
+                $this->queries[] = $url;
+
+                return ['data' => [
+                    ['node' => ['id' => 1, 'title' => 'あい', 'alternative_titles' => []]],
+                ]];
+            }
+        };
+
+        // One 3-byte character: byte-count passed, character-count refuses.
+        $this->assertNull($provider->findIdByTitle('あ'));
+        $this->assertSame([], $provider->queries, 'a 1-character query must never reach transport');
+
+        // Two characters (6 bytes): passes the door on both counts.
+        $this->assertSame(1, $provider->findIdByTitle('あい'));
+        $this->assertCount(1, $provider->queries);
+
+        // findCandidatesByTitle carries the same door.
+        $provider->queries = [];
+        $this->assertSame([], $provider->findCandidatesByTitle('あ', 5));
+        $this->assertSame([], $provider->queries);
     }
 
     // -------------------------------------------------------------------------
@@ -2346,7 +2533,8 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
     /**
      * Best-match floor, door half (phlix-myanimelist-011): a query shorter
-     * than MIN_QUERY_LENGTH_BYTES (2 bytes after trim) is refused before any
+     * than MIN_QUERY_LENGTH (2 characters after trim, counted with mb_strlen
+     * per phlix-myanimelist-036) is refused before any
      * HTTP request, mirroring the guard the deprecated filename path has
      * always applied in extractAnimeName(). Two-sided: the 1-char 'g' that
      * used to score 783 against "Ghost in the Shell" via the prefix band is

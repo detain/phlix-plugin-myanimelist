@@ -1698,6 +1698,84 @@ final class MyanimelistTransportTest extends TestCase
     }
 
     /**
+     * myanimelist-063 (S-mal-026): the credential class (401/403) names
+     * itself ONCE per dedup window. The first rejection inside a window
+     * logs the distinct 'credential rejected by MAL — verify client_id'
+     * class warning; every repeat inside the SAME window — whatever its
+     * status — stays per-request debug, and a rejection once the window
+     * lapses re-announces the class line. The REQUESTS remain unbudgeted
+     * (no tombstone on 401/403): only the log line is deduped, so an auth
+     * repair still takes effect immediately. Stepping fake clock with the
+     * park advancing it (shared-clock harness idiom) — no test sleeps.
+     */
+    public function test_credential_class_warning_is_deduplicated_per_window(): void
+    {
+        /** @var list<array{0: string, 1: string}> $records */
+        $records = [];
+
+        $capture = static function (string $lvl) use (&$records): callable {
+            return static function ($message) use (&$records, $lvl): void {
+                $records[] = [$lvl, (string) $message];
+            };
+        };
+
+        $logger = $this->createStub(\Psr\Log\LoggerInterface::class);
+        $logger->method('warning')->willReturnCallback($capture('warning'));
+        $logger->method('debug')->willReturnCallback($capture('debug'));
+
+        $provider = $this->makeProvider([
+            'anime/1' => new Response(401, [], '{"error":"invalid_client","note":"SECRET-BODY-MARKER"}'),
+            'anime/2' => new Response(403, [], '{"error":"forbidden","note":"SECRET-BODY-MARKER"}'),
+        ]);
+        $provider->setLogger($logger);
+
+        $now = 1000.0;
+        $provider->setClockForTest(static function () use (&$now): float {
+            return $now;
+        });
+        // The fake park advances the fake clock by exactly the wait it owed,
+        // so the limiter's slot maths terminates against the same base.
+        $provider->setTimerSleepForTest(static function (float $s) use (&$now): void {
+            $now += $s;
+        });
+
+        /** @return list<array{0: string, 1: string}> */
+        $classWarnings = static function (array $records): array {
+            return array_values(array_filter(
+                $records,
+                static fn (array $r): bool => str_contains($r[1], 'credential rejected by MAL — verify client_id')
+            ));
+        };
+
+        // One window, three rejections across BOTH credential statuses.
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/2'));
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
+
+        $classLines = $classWarnings($records);
+        $this->assertCount(1, $classLines, 'exactly one class warning per window, whatever the repeat count');
+        $this->assertSame('warning', $classLines[0][0], 'the class line logs at warning level');
+        $this->assertStringContainsString('401', $classLines[0][1], 'the class line names the status');
+        $this->assertStringNotContainsString('SECRET-BODY-MARKER', $classLines[0][1], 'body bytes never reach the log');
+
+        $repeatDebug = array_values(array_filter(
+            $records,
+            static fn (array $r): bool => $r[0] === 'debug' && str_contains($r[1], 'MAL API returned HTTP')
+        ));
+        $this->assertCount(2, $repeatDebug, 'repeated 401/403s stay per-request debug');
+        $this->assertStringContainsString('403', $repeatDebug[0][1], 'the debug line names the status');
+
+        // Window lapse (CREDENTIAL_WARN_WINDOW_SEC = 60 s from the first
+        // rejection at 1000.0): the class line re-announces itself.
+        $now = 1060.0;
+        $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/2'));
+
+        $classLines = $classWarnings($records);
+        $this->assertCount(2, $classLines, 'a rejection past the window opens a fresh class warning');
+        $this->assertStringContainsString('403', $classLines[1][1], 'the fresh class line names the new status');
+    }
+
+    /**
      * M-08 (minors lane W-min73): transport exception messages are composed
      * from REMOTE bytes — the vendored Request::onMessage throws
      * `Invalid response string: <start-line>` and unexpected-close errors

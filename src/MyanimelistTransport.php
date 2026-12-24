@@ -237,6 +237,21 @@ final class MyanimelistTransport
     private const NEGATIVE_CACHE_TTL_SEC = 60.0;
 
     /**
+     * Dedup window (seconds) for the credential-class warning
+     * (myanimelist-063, S-mal-026).
+     *
+     * 401/403 deliberately stay unbudgeted — every lookup retries them —
+     * so a wrong Client ID speaks on every request. The first rejection
+     * inside this window logs one distinct class warning; the rest of the
+     * window keeps them per-request debug. 60 s mirrors
+     * {@see NEGATIVE_CACHE_TTL_SEC}: long enough that a metadata pass
+     * stops drowning the signal in its own repetition, short enough that
+     * an operator who repaired the client_id sees a fresh failure
+     * re-announce itself within a minute.
+     */
+    private const CREDENTIAL_WARN_WINDOW_SEC = 60.0;
+
+    /**
      * Number of head entries each cache write inspects for expiry.
      *
      * phlix-myanimelist-022 (S-mal-016): a lapsed TTL used to bound only
@@ -378,10 +393,12 @@ final class MyanimelistTransport
      *
      * Deliberate scope: ONLY 404 is tombstoned. 429/503 already carry a
      * server-paced Retry-After back-off ({@see recordRetryAfterFromResponse()})
-     * and 401/403 keep their per-attempt warning for diagnosability — an
+     * and 401/403 keep their per-attempt REQUEST for diagnosability — an
      * authentication repair must take effect immediately, not after a TTL
-     * (phlix-myanimelist-003 family). Cleared with the positive cache on
-     * {@see dropState()}.
+     * (phlix-myanimelist-003 family). Only the credential-class LOG LINE is
+     * deduplicated per window (myanimelist-063, S-mal-026; see
+     * {@see self::$credentialWarnedUntil}). Cleared with the positive cache
+     * on {@see dropState()}.
      *
      * Unlike {@see self::$cache}, reads here never re-insert: entries are
      * fixed-size stamps with an absolute expiry, so FIFO order is enough to
@@ -524,6 +541,21 @@ final class MyanimelistTransport
      * current enable cycle — the gate warns once, then refuses silently.
      */
     private bool $coroutineRefusalLogged = false;
+
+    /**
+     * Monotonic instant until which the credential-class (401/403) warning
+     * is deduplicated (myanimelist-063, S-mal-026).
+     *
+     * The first rejection at or after this stamp logs the distinct class
+     * warning and opens a fresh {@see CREDENTIAL_WARN_WINDOW_SEC} window;
+     * repeats inside the window log per-request debug only. Deliberately
+     * NOT cleared by {@see dropState()} or {@see beginEnableCycle()} and
+     * never generation-sealed: this is a log-rate throttle, not per-enable
+     * correctness state — the window is the only reset, so a disable/
+     * re-enable inside a live window cannot double-signal, and a sealed
+     * stale flight that DID log its class line still owes the dedup.
+     */
+    private float $credentialWarnedUntil = 0.0;
 
     /**
      * Shared HTTP client instance for connection pooling.
@@ -1357,11 +1389,26 @@ final class MyanimelistTransport
             // so a wrong/revoked Client ID (401/403) is diagnosable instead of
             // a silent, forever "no results". A rejected credential is the
             // operator-error case worth a warning; everything else is debug.
+            // myanimelist-063 (S-mal-026): the credential class names itself
+            // ONCE per dedup window — the first 401/403 inside a window logs
+            // the distinct class warning, repeats stay per-request debug (the
+            // REQUESTS remain unbudgeted; only the log line is deduped, so an
+            // auth repair still takes effect immediately).
             if ($status === 401 || $status === 403) {
-                $this->log()?->warning(
-                    'MAL API returned HTTP ' . $status . ' — check the configured client_id '
-                    . '(revoked/invalid Client ID); request will not be cached.'
-                );
+                $warnNow = ($this->clock)();
+                if ($warnNow >= $this->credentialWarnedUntil) {
+                    $this->credentialWarnedUntil = $warnNow + self::CREDENTIAL_WARN_WINDOW_SEC;
+                    $this->log()?->warning(
+                        'MAL plugin: credential rejected by MAL — verify client_id '
+                        . '(HTTP ' . $status . ' — revoked/invalid Client ID); this class logs once per '
+                        . self::CREDENTIAL_WARN_WINDOW_SEC . 's window; request will not be cached.'
+                    );
+                } else {
+                    $this->log()?->debug(
+                        'MAL API returned HTTP ' . $status
+                        . ' (credential class; class warning already logged this window)'
+                    );
+                }
             } else {
                 $this->log()?->debug('MAL API returned HTTP ' . $status);
             }

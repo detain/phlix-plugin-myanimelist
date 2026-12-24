@@ -1593,10 +1593,11 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
     /**
      * PG-176 end-to-end: a details payload whose average_episode_duration is a
-     * numeric string beyond the int range saturates to PHP_INT_MAX through
-     * parseAnimeResponse()'s is_numeric cast (measured PHP 8.3 x86-64
-     * behavior), and the full parse → mapToMetadataReturn chain must then
-     * OMIT runtime_ticks entirely (S-myanimelist-06: absent, never
+     * numeric string beyond the plausible range is refused outright by
+     * parseAnimeResponse()'s bounded-int gate (S-mal-010 /
+     * phlix-myanimelist-012 — the former saturating is_numeric cast to
+     * PHP_INT_MAX is gone), and the full parse → mapToMetadataReturn chain
+     * then OMITS runtime_ticks entirely (S-myanimelist-06: absent, never
      * present-null) — never the float overflow escaping the strict int
      * return type as a TypeError.
      */
@@ -1608,7 +1609,7 @@ final class MyanimelistMetadataProviderTest extends TestCase
 
         /** @var array<string, mixed> $parsed */
         $parsed = $this->invokePrivate($this->makeProvider(), 'parseAnimeResponse', [$decoded]);
-        $this->assertSame(PHP_INT_MAX, $parsed['episode_length']);
+        $this->assertNull($parsed['episode_length']);
 
         /** @var array<string, mixed> $result */
         $result = $this->invokePrivate($this->makeProvider(), 'mapToMetadataReturn', [$parsed]);

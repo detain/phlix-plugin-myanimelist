@@ -47,6 +47,58 @@ final class MyanimelistMapper
      */
     private const TICKS_PER_SECOND = 10_000_000;
 
+    // -------------------------------------------------------------------------
+    // Hostile-input bounds (phlix-myanimelist-012/-021, S-mal-010)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Cap on synonyms carried out of parseAnimeResponse(). The transport
+     * caps raw bytes (8 MiB), but that bounds the document, not the mapped
+     * shape: every surviving synonym is materialized here and then scored
+     * title-by-title downstream, so the fan-out must be cut at map time.
+     * 50 is far above any legitimate MAL entry (single digits are the norm)
+     * and far below what an 8 MiB document can smuggle.
+     */
+    private const MAX_SYNONYMS = 50;
+
+    /** Cap on genre names carried out of parseAnimeResponse() (MAL ships <15 in practice). */
+    private const MAX_GENRES = 20;
+
+    /**
+     * Consideration window on the `pictures` list (fanart is taken from the
+     * first entry only — see {@see extractFanartUrl()} — so this bounds the
+     * slice any future pass may walk, not the selection law itself).
+     */
+    private const MAX_PICTURES = 20;
+
+    /** Consideration window on the `studios` list (the first entry is the studio). */
+    private const MAX_STUDIOS = 10;
+
+    /**
+     * Plausible start-year window. 1900 sits under the first animated works
+     * MAL ever lists (1907); 2099 is a generous ceiling for announced
+     * titles. Anything outside is corrupt or hostile payload, not a year —
+     * '0000' and '1999x' are the canonical refusals this window enforces
+     * together with the YYYY / YYYY- prefix shape law.
+     */
+    private const YEAR_MIN = 1900;
+    private const YEAR_MAX = 2099;
+
+    /** MAL's `mean` user score lives on the 0–10 scale; outside it is junk. */
+    private const RATING_MIN = 0.0;
+    private const RATING_MAX = 10.0;
+
+    /**
+     * Upper bounds for the integer detail fields, chosen far above any real
+     * MAL value (most-scored titles sit in the low millions; longest
+     * running shows in the thousands of episodes; no episode averages over
+     * a day) so saturation strings and negative junk are refused at the
+     * gate instead of riding to the host wire (phlix-myanimelist-012).
+     */
+    private const MAX_VOTE_COUNT = 100_000_000;
+    private const MAX_EPISODES = 100_000;
+    private const MAX_EPISODE_LENGTH_SEC = 86_400;
+
 
     /**
      * Re-shape adapter image groups into the host-facing list contract.
@@ -116,6 +168,13 @@ final class MyanimelistMapper
             foreach ($altTitles['synonyms'] as $synonym) {
                 if (is_string($synonym) && $synonym !== '') {
                     $synonyms[] = $synonym;
+                    // Map-time fan-out cap (phlix-myanimelist-021): the raw
+                    // byte cap bounds the document, not this list — an 8 MiB
+                    // payload can carry hundreds of thousands of synonyms
+                    // that every downstream title pass would then score.
+                    if (count($synonyms) >= self::MAX_SYNONYMS) {
+                        break;
+                    }
                 }
             }
         }
@@ -145,13 +204,21 @@ final class MyanimelistMapper
                     && $genre['name'] !== ''
                 ) {
                     $genres[] = $genre['name'];
+                    // Map-time fan-out cap (phlix-myanimelist-021).
+                    if (count($genres) >= self::MAX_GENRES) {
+                        break;
+                    }
                 }
             }
         }
 
         $studio = null;
         if (isset($raw['studios']) && is_array($raw['studios']) && $raw['studios'] !== []) {
-            $firstStudio = $raw['studios'][0] ?? null;
+            // Consideration window only (phlix-myanimelist-021): the first
+            // entry is still the studio; the cap bounds how much of a
+            // hostile list the slice materializes for any future walk.
+            $studios = array_slice($raw['studios'], 0, self::MAX_STUDIOS);
+            $firstStudio = $studios[0] ?? null;
             if (is_array($firstStudio) && isset($firstStudio['name']) && is_string($firstStudio['name'])) {
                 $studio = $firstStudio['name'];
             }
@@ -164,14 +231,9 @@ final class MyanimelistMapper
             ? $raw['rating']
             : null;
 
-        // Parse year from start_date "YYYY-MM-DD" or "YYYY"
-        $year = null;
-        if (isset($raw['start_date']) && is_string($raw['start_date']) && strlen($raw['start_date']) >= 4) {
-            $yearStr = substr($raw['start_date'], 0, 4);
-            if (ctype_digit($yearStr)) {
-                $year = (int) $yearStr;
-            }
-        }
+        // Parse year from start_date "YYYY-MM-DD" or "YYYY" — anchored to a
+        // plausible window with a real shape law (phlix-myanimelist-012).
+        $year = $this->parseYear($raw['start_date'] ?? null);
 
         $title = isset($raw['title']) && is_string($raw['title']) ? $raw['title'] : '';
 
@@ -187,24 +249,26 @@ final class MyanimelistMapper
                 : null,
             'year'           => $year,
             'genres'         => $genres,
-            'rating'         => isset($raw['mean']) && is_numeric($raw['mean']) ? (float) $raw['mean'] : null,
-            'vote_count'     => isset($raw['num_scoring_users']) && is_numeric($raw['num_scoring_users'])
-                ? (int) $raw['num_scoring_users']
-                : null,
+            // Bounded coercions (phlix-myanimelist-012): is_numeric + a bare
+            // cast admitted '1e999' → INF, negatives and PHP_INT_MAX
+            // saturation; every field now passes the shared is_finite +
+            // range gate before it can ride onto the host wire.
+            'rating'         => $this->boundedFloat($raw['mean'] ?? null, self::RATING_MIN, self::RATING_MAX),
+            'vote_count'     => $this->boundedInt($raw['num_scoring_users'] ?? null, 0, self::MAX_VOTE_COUNT),
             'poster_url'     => $pictureLarge ?? $pictureMedium,
             'fanart_url'     => $this->extractFanartUrl($raw),
-            'episodes'       => isset($raw['num_episodes']) && is_numeric($raw['num_episodes'])
-                ? (int) $raw['num_episodes']
-                : null,
+            'episodes'       => $this->boundedInt($raw['num_episodes'] ?? null, 0, self::MAX_EPISODES),
             'media_type'     => isset($raw['media_type']) && is_string($raw['media_type'])
                 ? $raw['media_type']
                 : null,
             'status'         => isset($raw['status']) && is_string($raw['status']) ? $raw['status'] : null,
             'studio'         => $studio,
             'adult_rating'   => $adultRating,
-            'episode_length' => isset($raw['average_episode_duration']) && is_numeric($raw['average_episode_duration'])
-                ? (int) $raw['average_episode_duration']
-                : null,
+            'episode_length' => $this->boundedInt(
+                $raw['average_episode_duration'] ?? null,
+                0,
+                self::MAX_EPISODE_LENGTH_SEC
+            ),
         ];
     }
 
@@ -225,7 +289,11 @@ final class MyanimelistMapper
             return null;
         }
 
-        $first = $raw['pictures'][0] ?? null;
+        // Consideration window only (phlix-myanimelist-021): the first entry
+        // is still the fanart; the cap bounds how much of a hostile list is
+        // materialized for any future walk.
+        $pictures = array_slice($raw['pictures'], 0, self::MAX_PICTURES);
+        $first = $pictures[0] ?? null;
         if (!is_array($first)) {
             return null;
         }
@@ -270,6 +338,111 @@ final class MyanimelistMapper
         }
 
         return $value;
+    }
+
+    /**
+     * Bounded float coercion for upstream numeric fields.
+     *
+     * The mapper's law, shared with `recordRetryAfterFromResponse()`'s
+     * `is_finite()` guard (phlix-myanimelist-012; the precedent lives at
+     * MyanimelistTransport.php:1356-1358): `is_numeric` alone admits
+     * `'1e999'`, which casts to INF and survives every downstream
+     * null/''/[] filter until `json_encode` throws on the host wire — and
+     * the poisoned answer is cached as a success before that. So a value
+     * only converts when it is numeric, its float cast is finite, and it
+     * lands inside the named range; anything else is null (absent, never
+     * present-null, per the S-myanimelist-06 map contract).
+     *
+     * @param mixed $value Raw field value from decoded MAL JSON.
+     * @param float $min   Lower bound of the plausible range (inclusive).
+     * @param float $max   Upper bound of the plausible range (inclusive).
+     *
+     * @return float|null The coerced value, or null when out of range/junk.
+     */
+    public function boundedFloat(mixed $value, float $min, float $max): ?float
+    {
+        if (!is_numeric($value)) {
+            return null;
+        }
+
+        $candidate = (float) $value;
+        if (!is_finite($candidate)) {
+            return null;
+        }
+
+        if ($candidate < $min || $candidate > $max) {
+            return null;
+        }
+
+        return $candidate;
+    }
+
+    /**
+     * Bounded int coercion for upstream numeric fields.
+     *
+     * The int twin of {@see boundedFloat()} (phlix-myanimelist-012): a
+     * numeric string beyond the int range saturates to PHP_INT_MAX under an
+     * `(int)` cast, and negatives sail through untouched. Going through the
+     * float domain rejects both in one move — saturation is caught by the
+     * range bound (every cap here is far below PHP_INT_MAX), and
+     * `is_finite()` catches an INF arm before any int cast sees it.
+     *
+     * @param mixed $value Raw field value from decoded MAL JSON.
+     * @param int   $min   Lower bound of the plausible range (inclusive).
+     * @param int   $max   Upper bound of the plausible range (inclusive).
+     *
+     * @return int|null The coerced value, or null when out of range/junk.
+     */
+    public function boundedInt(mixed $value, int $min, int $max): ?int
+    {
+        if (!is_numeric($value)) {
+            return null;
+        }
+
+        $asFloat = (float) $value;
+        if (!is_finite($asFloat)) {
+            return null;
+        }
+
+        if ($asFloat < (float) $min || $asFloat > (float) $max) {
+            return null;
+        }
+
+        return (int) $value;
+    }
+
+    /**
+     * Parse a MAL `start_date` into a plausible calendar year.
+     *
+     * The former law accepted any string whose first four bytes were digits
+     * ("1999x" → 1999, "0000" → 0): a prefix test with no shape and no
+     * window. The anchor (phlix-myanimelist-012) is threefold — the value
+     * must read as `YYYY` or `YYYY-` (a full date is NOT demanded, MAL
+     * legitimately emits bare years), the digits must form a year inside
+     * YEAR_MIN..YEAR_MAX, and anything else yields null.
+     *
+     * @param mixed $startDate Raw `start_date` value from decoded MAL JSON.
+     *
+     * @return int|null The year, or null when absent/hostile.
+     */
+    public function parseYear(mixed $startDate): ?int
+    {
+        if (!is_string($startDate) || strlen($startDate) < 4) {
+            return null;
+        }
+
+        // Shape: exactly four digits, then end-of-string or '-'. A fourth
+        // byte of 'x', '5' or '/' fails the anchor outright.
+        if (preg_match('/^(\d{4})(?:-|$)/', $startDate, $m) !== 1) {
+            return null;
+        }
+
+        $year = (int) $m[1];
+        if ($year < self::YEAR_MIN || $year > self::YEAR_MAX) {
+            return null;
+        }
+
+        return $year;
     }
 
     // -------------------------------------------------------------------------
@@ -502,10 +675,11 @@ final class MyanimelistMapper
      *
      * Uses the host tick convention (1 second = 10,000,000 100ns ticks).
      * Durations at or beyond the largest safely-multipliable int are reported
-     * as unknown (PG-176): parseAnimeResponse() saturates an out-of-range
-     * numeric string to PHP_INT_MAX through its is_numeric cast, and under
-     * strict_types an overflowing product would leave this `: ?int` as a
-     * TypeError thrown inside the metadata refresh, not a null runtime.
+     * as unknown (PG-176): under strict_types an overflowing product would
+     * leave this `: ?int` as a TypeError thrown inside the metadata refresh,
+     * not a null runtime. Since S-mal-010 the parse boundary already refuses
+     * out-of-range values through the bounded-int gate, so the guard here is
+     * defense-in-depth for this public seam's direct callers.
      *
      * @param mixed $seconds Average episode duration in seconds.
      *

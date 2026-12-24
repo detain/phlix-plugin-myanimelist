@@ -1060,6 +1060,16 @@ final class MyanimelistTransport
      * outlives the request budget plus grace is wedged, and a follower must
      * not spin forever behind one.
      *
+     * The bound follows the CURRENT back-off horizon (phlix-myanimelist-018,
+     * S-mal-014): a leader registered before a window was recorded may still
+     * be legitimately parked behind it, and a joiner that abandons at the
+     * plain envelope re-walks this whole chain once per 11 s for an answer
+     * the flight will still produce. So the window still open at entry is
+     * added to the request envelope — capped at the inline-park envelope
+     * {@see enforceRateLimit()} grants the leader itself (S-mal-013): a
+     * window past that cap is one the leader defers rather than parks, so
+     * waiting it out would only spin behind a wedged leader.
+     *
      * @return bool true = the flight finished (consult memory for its
      *     answer); false = the wait bound elapsed with the leader still in
      *     flight — the caller answers no-result rather than double-booking
@@ -1067,7 +1077,16 @@ final class MyanimelistTransport
      */
     public function awaitFlight(string $cacheKey): bool
     {
-        $deadline = ($this->clock)() + self::HTTP_TIMEOUT_SEC + 1.0;
+        $now = ($this->clock)();
+
+        // Horizon at entry, not per tick: a window re-opened mid-wait is
+        // earned by some other flight, and this joiner's bound stays a
+        // measurement made when it committed to waiting.
+        $openWindow = max(0.0, $this->retryAfterUntil - $now);
+        $deadline = $now
+            + min($openWindow, self::RATE_LIMIT_MAX_INLINE_PARK_SEC)
+            + self::HTTP_TIMEOUT_SEC
+            + 1.0;
 
         while (isset($this->inFlight[$cacheKey]) && ($this->clock)() < $deadline) {
             ($this->waitTick)();

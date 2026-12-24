@@ -4091,4 +4091,164 @@ final class MyanimelistTransportTest extends TestCase
         });
         $this->assertTrue($provider->enforceRateLimit(), 'one contained throw after healing must not re-refuse');
     }
+
+    // -------------------------------------------------------------------------
+    // S-mal-014 joiner deadline alignment + abandonment-arm regression net
+    // (phlix-myanimelist-018/-033)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Park a leader flight on the fiber harness's transport with a recorded
+     * back-off horizon, and a wait tick that advances the fake clock a full
+     * second per yield. No fiber is involved: called outside a coroutine,
+     * awaitFlight's deadline loop runs synchronously against the seams, so
+     * the test drives the joiner's whole wait by fake time only.
+     *
+     * @return array{0: MyanimelistMetadataProvider, 1: \stdClass, 2: string}
+     *     provider, counters (->now on the fake clock), cache key of the
+     *     registered in-flight entry
+     */
+    private function makeParkedFlightHarness(float $retryAfterUntil): array
+    {
+        $counters = new \stdClass();
+        $counters->now = 1_760_000_000.0;
+
+        $provider = $this->makeFiberProvider([
+            'api.myanimelist.net' => new Response(200, [], '{"id":1,"title":"Cowboy Bebop"}'),
+        ], $counters);
+
+        $key = md5('https://api.myanimelist.net/v2/anime/1');
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+
+        $flight = $ref->getProperty('inFlight');
+        $flight->setAccessible(true);
+        $flight->setValue($this->transportOf($provider), [$key => true]);
+
+        $until = $ref->getProperty('retryAfterUntil');
+        $until->setAccessible(true);
+        $until->setValue($this->transportOf($provider), $retryAfterUntil);
+
+        $provider->setWaitTickForTest(static function () use ($counters): void {
+            $counters->now += 1.0;
+        });
+
+        return [$provider, $counters, $key];
+    }
+
+    /**
+     * phlix-myanimelist-018: a 30 s window open at entry puts the joiner's
+     * bound at min(30, 11 s park cap) + 10 s request + 1 s grace = 22 s —
+     * the leader's own worst legitimate flight (capped park + request
+     * envelope, the S-mal-013 posture). A leader that lands at t+15 is one
+     * the joiner used to abandon at t+11 and then re-walk the chain against.
+     *
+     * PRE-FIX THIS IS RED BY DESIGN: the plain-envelope bound abandoned at
+     * t+11 with the flight still registered, answering no-result.
+     */
+    public function test_a_joiner_waits_the_recorded_window_past_the_plain_envelope(): void
+    {
+        [$provider, $counters, $key] = $this->makeParkedFlightHarness(1_760_000_030.0);
+
+        $transport = $this->transportOf($provider);
+        $base = $counters->now;
+
+        $flight = new \ReflectionProperty(MyanimelistTransport::class, 'inFlight');
+        $flight->setAccessible(true);
+
+        // The leader completes at t+15 — inside the aligned bound, past the
+        // old 11 s one.
+        $provider->setWaitTickForTest(static function () use ($counters, $flight, $transport, $base, $key): void {
+            $counters->now += 1.0;
+
+            if ($counters->now >= $base + 15.0) {
+                $current = $flight->getValue($transport);
+                unset($current[$key]);
+                $flight->setValue($transport, $current);
+            }
+        });
+
+        $this->assertTrue(
+            $transport->awaitFlight($key),
+            'a joiner of a leader parked behind a recorded window must still be waiting when that flight lands at 15 s'
+        );
+        $this->assertSame($base + 15.0, $counters->now, 'the wait ran past the plain 11 s envelope to the leader\'s landing');
+    }
+
+    /**
+     * phlix-myanimelist-018 cap arm: a 300 s recorded window is one the
+     * leader itself defers rather than parks (S-mal-013), so the joiner must
+     * not wait it out. The bound saturates at the park cap: 11 + 10 + 1 =
+     * 22 s, not 311.
+     */
+    public function test_the_joiner_bound_is_capped_at_the_leader_park_envelope(): void
+    {
+        [$provider, $counters, $key] = $this->makeParkedFlightHarness(1_760_000_300.0);
+
+        $transport = $this->transportOf($provider);
+        $base = $counters->now;
+
+        $this->assertFalse($transport->awaitFlight($key), 'a window past the cap must not strand the joiner behind a leader that would defer it anyway');
+        $this->assertSame($base + 22.0, $counters->now, 'the bound is the capped horizon plus the request envelope, not the full recorded window');
+        $this->assertArrayHasKey(
+            $key,
+            $this->readTransportProp($provider, 'inFlight'),
+            'the leader is still in flight at the abandon — the caller answers no-result rather than double-booking MAL'
+        );
+    }
+
+    /**
+     * phlix-myanimelist-033 (mutation-proven pin): with no window in force
+     * the bound stays the plain request envelope (10 + 1 = 11 s) and a
+     * joiner that outruns it must return FALSE while the leader's entry is
+     * still registered. Mutating the abandon arm's `return !isset(...)` to
+     * `return true` (fly anyway) reddens this test.
+     */
+    public function test_the_abandon_arm_answers_no_result_while_the_leader_is_still_in_flight(): void
+    {
+        [$provider, $counters, $key] = $this->makeParkedFlightHarness(0.0);
+
+        $transport = $this->transportOf($provider);
+        $base = $counters->now;
+
+        $this->assertFalse(
+            $transport->awaitFlight($key),
+            'a joiner that outruns its bound must not fly anyway behind a request the leader may still be sending'
+        );
+        $this->assertSame($base + 11.0, $counters->now, 'no window in force: the bound is the plain request envelope');
+        $this->assertArrayHasKey($key, $this->readTransportProp($provider, 'inFlight'));
+    }
+
+    /**
+     * phlix-myanimelist-018: the horizon term is the window STILL OPEN at
+     * entry — an already-elapsed recorded deadline contributes nothing and
+     * must never shorten the envelope below it (the max(0, ...) guard).
+     */
+    public function test_a_stale_recorded_window_does_not_shorten_the_joiner_envelope(): void
+    {
+        [$provider, $counters, $key] = $this->makeParkedFlightHarness(1_759_999_995.0);
+
+        $transport = $this->transportOf($provider);
+        $base = $counters->now;
+
+        $this->assertFalse($transport->awaitFlight($key));
+        $this->assertSame($base + 11.0, $counters->now, 'an expired window extends the bound by 0 s, never by a negative amount');
+    }
+
+    /**
+     * phlix-myanimelist-018: a window shorter than the park cap extends the
+     * bound by exactly its open time: 5 s window + 10 s request + 1 s grace
+     * = 16 s. This pins the follow-the-horizon arithmetic itself, not just
+     * the saturated cap.
+     */
+    public function test_a_window_shorter_than_the_cap_extends_the_bound_by_exactly_its_open_time(): void
+    {
+        [$provider, $counters, $key] = $this->makeParkedFlightHarness(1_760_000_005.0);
+
+        $transport = $this->transportOf($provider);
+        $base = $counters->now;
+
+        $this->assertFalse($transport->awaitFlight($key));
+        $this->assertSame($base + 16.0, $counters->now, 'the joiner bound follows the current retryAfterUntil horizon exactly');
+    }
 }

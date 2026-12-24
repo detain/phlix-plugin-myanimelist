@@ -1849,6 +1849,9 @@ final class MyanimelistMetadataProviderTest extends TestCase
     public function test_get_http_client_creates_client_on_first_call(): void
     {
         $provider = $this->makeProvider();
+        // Construction is regime-gated (phlix-myanimelist-004): the hooked
+        // regime is the only topology allowed to build the pool.
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
 
         $reflection = new \ReflectionClass($provider);
         $httpClientProp = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
@@ -3296,6 +3299,11 @@ final class MyanimelistMetadataProviderTest extends TestCase
         $provider->onDisable();
 
         $this->assertNull($property->getValue($this->transportOf($provider)), 'onDisable() must drop the pooled client');
+
+        // The rebuild goes through the construction-point regime gate
+        // (phlix-myanimelist-004): declare the hooked regime so the lazy
+        // connect step this test pins is reachable.
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
 
         $rebuilt = $this->invokePrivate($provider, 'getHttpClient', []);
         $this->assertInstanceOf(\Workerman\Http\Client::class, $rebuilt);

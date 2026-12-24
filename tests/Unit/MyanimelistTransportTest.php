@@ -660,6 +660,10 @@ final class MyanimelistTransportTest extends TestCase
     private function dialedSslContext(array $settings, ?\Psr\Log\LoggerInterface $logger = null): array
     {
         $provider = $this->makeDriver($settings);
+        // Client construction is regime-gated (phlix-myanimelist-004): the
+        // lazy connect step under test is only reachable under the hooked
+        // regime, so declare it through the probe seam.
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
         if ($logger !== null) {
             $provider->setLogger($logger);
         }
@@ -789,6 +793,8 @@ final class MyanimelistTransportTest extends TestCase
     public function test_client_constructor_timeouts_reach_the_pool_options_not_vendor_defaults(): void
     {
         $provider = $this->makeDriver(['client_id' => 'test-id']);
+        // Construction requires the hooked regime (phlix-myanimelist-004).
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
 
         $client = $this->invoke($provider, 'getHttpClient', []);
 
@@ -2776,5 +2782,163 @@ final class MyanimelistTransportTest extends TestCase
             $this->assertCount(1, $rows, 'non-opt-in candidates values keep the single-result contract');
             $this->assertArrayNotHasKey('score', $rows[0]);
         }
+    }
+
+    /**
+     * phlix-myanimelist-004 acceptance (a): requestAndWait() is public and
+     * $url is caller-supplied — an off-origin URL must be refused BEFORE the
+     * X-MAL-CLIENT-ID header is composed, so the credential can never ride
+     * to a foreign origin. The recording fake client proves the client was
+     * never consulted (no options array was ever built — the header is
+     * absent because nothing carrying it exists). The arms mirror the
+     * nextPageUrl doctrine: foreign host, scheme downgrade, off-port
+     * same-host, and a hostless relative URL are all refused; the pinned
+     * origin (and the explicit :443 https already implies) still rides with
+     * the credential attached. Refused URLs are caller bytes and must never
+     * be echoed to the log.
+     */
+    public function test_request_and_wait_refuses_off_origin_urls_before_attaching_credential(): void
+    {
+        $observed = new \stdClass();
+        $observed->urls = [];
+        $observed->options = [];
+
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+        $provider->setClockForTest(static fn (): float => 1000.0);
+        $provider->setWaitTickForTest(static function (): void {
+        });
+        // Hooked regime: the refusals under test must come from the origin
+        // pin itself, not from the construction-point gate (below).
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => true);
+
+        $fakeClient = new class ($observed) extends Client {
+            public function __construct(private \stdClass $observed)
+            {
+                // Deliberately skip parent::__construct(): no pool/Channel.
+            }
+
+            public function request(string $url, array $options = []): mixed
+            {
+                $this->observed->urls[] = $url;
+                $this->observed->options = $options;
+                ($options['success'])(new Response(200, [], '{}'));
+
+                return null;
+            }
+        };
+
+        $ref = new \ReflectionClass(MyanimelistTransport::class);
+        $httpClient = $ref->getProperty('httpClient');
+        $httpClient->setAccessible(true);
+        $httpClient->setValue($this->transportOf($provider), $fakeClient);
+
+        $logger = new class extends AbstractLogger {
+            /** @var list<string> */
+            public array $warnings = [];
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                if ((string) $level === 'warning') {
+                    $this->warnings[] = (string) $message;
+                }
+            }
+        };
+        $provider->setLogger($logger);
+
+        $refused = [
+            'foreign host' => 'https://evil.example.com/steal?id=1',
+            'scheme downgrade' => 'http://api.myanimelist.net/v2/anime/1',
+            'off-port same host' => 'https://api.myanimelist.net:2083/v2/anime/1',
+            'relative url' => '/v2/anime/1',
+        ];
+        foreach ($refused as $label => $url) {
+            $this->assertNull(
+                $this->invoke($provider, 'requestAndWait', [$url]),
+                $label . ' must be refused by the origin pin'
+            );
+        }
+
+        $this->assertSame(
+            [],
+            $observed->urls,
+            'a refused URL must never reach the client: no options carrying X-MAL-CLIENT-ID were ever built'
+        );
+        $this->assertCount(4, $logger->warnings, 'each refusal logs exactly one warning');
+        foreach ($logger->warnings as $warning) {
+            $this->assertStringNotContainsString('evil.example.com', $warning, 'the refused URL stays out of the log');
+        }
+
+        // Control: the pinned origin still rides, credential attached — the
+        // pin refuses off-origin URLs, not the transport itself.
+        $response = $this->invoke($provider, 'requestAndWait', ['https://api.myanimelist.net/v2/anime/1']);
+        $this->assertInstanceOf(Response::class, $response);
+        $this->assertSame(
+            'test-id',
+            $observed->options['headers']['X-MAL-CLIENT-ID'] ?? '(absent)',
+            'the on-origin control request must carry the credential'
+        );
+
+        // The port https already implies is not a second origin.
+        $this->assertInstanceOf(
+            Response::class,
+            $this->invoke($provider, 'requestAndWait', ['https://api.myanimelist.net:443/v2/anime/2'])
+        );
+    }
+
+    /**
+     * phlix-myanimelist-004 acceptance (b): getHttpClient() enforces the
+     * coroutine-regime check at the construction point — an unhooked worker
+     * must never hold a lazily-built blocking pool, whichever caller reaches
+     * the "connect" step. The refusal throws and leaves no client behind;
+     * the injected-double topology stays untouched (early return above the
+     * gate — every other suite here relies on it).
+     */
+    public function test_get_http_client_refuses_construction_under_unhooked_regime(): void
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => false);
+
+        try {
+            $this->invoke($provider, 'getHttpClient', []);
+            $this->fail('construction under the unhooked regime must throw');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('refuses to construct its HTTP client', $e->getMessage());
+            $this->assertStringContainsString('coroutine runtime', $e->getMessage());
+        }
+
+        $prop = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
+        $prop->setAccessible(true);
+        $this->assertNull(
+            $prop->getValue($this->transportOf($provider)),
+            'the refusal must not leave a built pool behind'
+        );
+    }
+
+    /**
+     * phlix-myanimelist-004: the direct-call topology the httpGetJson()
+     * gate never covered — requestAndWait() on an unhooked worker with no
+     * client built yet. The construction-point throw is contained by the
+     * method's own try/catch (answered no-result, logged as a transport
+     * error) and the lazy client stays null: a direct caller can neither
+     * block the resident worker on a pool nor exfiltrate through one.
+     */
+    public function test_direct_request_and_wait_under_unhooked_regime_never_builds_a_client(): void
+    {
+        $provider = $this->makeDriver(['client_id' => 'test-id']);
+        $provider->setClockForTest(static fn (): float => 1000.0);
+        $provider->setWaitTickForTest(static function (): void {
+        });
+        $provider->setCoroutineHooksProbeForTest(static fn (): bool => false);
+
+        $this->assertNull(
+            $this->invoke($provider, 'requestAndWait', ['https://api.myanimelist.net/v2/anime/1'])
+        );
+
+        $prop = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
+        $prop->setAccessible(true);
+        $this->assertNull(
+            $prop->getValue($this->transportOf($provider)),
+            'a direct unhooked requestAndWait must never build the transport'
+        );
     }
 }

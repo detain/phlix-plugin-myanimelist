@@ -345,8 +345,10 @@ final class MyanimelistTransport
      *
      * Without the hook the tick blocks the worker outright: a full
      * HTTP_TIMEOUT_SEC+1 deadline loop is ~11 seconds of hard stall. That
-     * regime is refused upstream by {@see coroutineHooksActive()} in
-     * {@see httpGetJson()} (phlix-myanimelist-001).
+     * regime is refused by {@see coroutineHooksActive()} twice over: the
+     * {@see httpGetJson()} gate for the lookup path, and the construction-
+     * point check in {@see getHttpClient()} for direct requestAndWait()
+     * callers (phlix-myanimelist-001/-004).
      *
      * @var \Closure(): void
      */
@@ -615,12 +617,16 @@ final class MyanimelistTransport
         // a lookup parks the RESIDENT worker — 11 s per call, up to
         // MAX_RETRY_AFTER_SEC per recorded back-off — instead of honoring the
         // non-blocking MetadataSourceInterface contract. Refuse the regime
-        // once, loudly, and short-circuit: getHttpClient() is only reachable
-        // past this gate, so a real unhooked worker never builds a client and
-        // the refusal is stable. A non-null client here means either a
-        // hermetic test double (which replaces the blocking primitives) or an
-        // already-live hooked regime (hooks are boot-pinned before the first
-        // lookup server-side) — both are safe, the gate is for neither.
+        // once, loudly, and short-circuit before a limiter slot is spent.
+        // This gate is the lookup path's fail-fast, NOT the only guard:
+        // getHttpClient() enforces the same regime check at the client-
+        // construction point (phlix-myanimelist-004), so even a direct
+        // requestAndWait() call refuses an unhooked worker instead of
+        // lazily building a blocking pool. A non-null client here means
+        // either a hermetic test double (which replaces the blocking
+        // primitives) or an already-live hooked regime (hooks are boot-pinned
+        // before the first lookup server-side) — both are safe, the gate is
+        // for neither.
         if (!$this->coroutineHooksActive() && $this->httpClient === null) {
             if (!$this->coroutineRefusalLogged) {
                 $this->coroutineRefusalLogged = true;
@@ -856,19 +862,60 @@ final class MyanimelistTransport
      *    deadline loop yields via the tick seam until one fires or the
      *    budget is exhausted, so a lost callback can never wedge the caller.
      *
-     * The real lookup path reaches either topology only past the regime
-     * gate in {@see httpGetJson()}, which refuses unhooked workers outright
-     * (phlix-myanimelist-001); a hooked worker calling OUTSIDE a native
-     * coroutine takes the fallback, whose hook-yielded tick is the poll
-     * pattern the phlix-server/CLAUDE.md sanctions.
+     * Guards this method answers for itself (phlix-myanimelist-004): it is
+     * public and $url is caller-supplied, so the URL's ORIGIN is pinned to
+     * https://api.myanimelist.net (host, scheme and port — the same doctrine
+     * nextPageUrl enforces, phlix-myanimelist-019/-022) before the
+     * X-MAL-CLIENT-ID header is built (an off-origin URL is refused
+     * outright, credential never attached), and {@see getHttpClient()}
+     * enforces the coroutine-regime check at the client-construction point,
+     * so a direct call from an unhooked worker never builds a pool either —
+     * the httpGetJson() gate is the lookup path's fail-fast, not the only
+     * guard. A hooked worker calling OUTSIDE a native coroutine takes the
+     * fallback, whose hook-yielded tick is the poll pattern the
+     * phlix-server/CLAUDE.md sanctions.
      *
-     * @param string $url Full URL to request.
+     * @param string $url Full URL to request; must target
+     *     {@see self::API_HOST} over 443-or-default https or the call is
+     *     refused.
      *
-     * @return Response|null The HTTP response, or null on transport error or
-     *     timeout.
+     * @return Response|null The HTTP response, or null on a refused URL,
+     *     transport error or timeout.
      */
     public function requestAndWait(string $url): ?Response
     {
+        // phlix-myanimelist-004: credential-exfiltration last line. Every
+        // request issued below carries X-MAL-CLIENT-ID; a caller (or a
+        // future call site) that hands this method an off-API URL would ship
+        // the Client ID to that origin. Refuse BEFORE the header array is
+        // composed: no options carrying the credential are ever built and the
+        // client is never consulted. The arms mirror the nextPageUrl doctrine
+        // (phlix-myanimelist-019/-022): host is API_HOST (DNS is
+        // case-insensitive), scheme is https (a downgrade sends the
+        // credential in clear), and any explicit port is the 443 https
+        // already implies (an off-port same-host URL is a different origin).
+        // A malformed or hostless URL cannot satisfy the arms either —
+        // parse_url answers null/false, refused by the is_string arms. The
+        // refused URL is deliberately NOT echoed to the log: it is
+        // caller-supplied bytes (see scrubForLog's rationale).
+        $pinHost = parse_url($url, PHP_URL_HOST);
+        $pinScheme = parse_url($url, PHP_URL_SCHEME);
+        $pinPort = parse_url($url, PHP_URL_PORT);
+        if (
+            !is_string($pinHost)
+            || strcasecmp($pinHost, self::API_HOST) !== 0
+            || !is_string($pinScheme)
+            || strcasecmp($pinScheme, 'https') !== 0
+            || ($pinPort !== null && $pinPort !== 443)
+        ) {
+            $this->log()?->warning(
+                'MAL plugin: requestAndWait refused a URL outside https://' . self::API_HOST
+                . '; X-MAL-CLIENT-ID was not attached and no request was issued'
+            );
+
+            return null;
+        }
+
         $headers = [
             self::CLIENT_ID_HEADER => $this->clientId,
             'Accept' => 'application/json',
@@ -1249,11 +1296,37 @@ final class MyanimelistTransport
      *
      * Disabling verification is logged as a warning: the credential-bearing
      * HTTPS path silently loses peer authentication and must never go quiet.
+     *
+     * The coroutine-regime check is enforced HERE, at the construction arm
+     * (phlix-myanimelist-004): this method is public and requestAndWait()
+     * reaches it directly, so the httpGetJson() gate alone left an unhooked
+     * direct caller a path to a pool whose every connect/read blocks the
+     * resident worker. Building the client in an unhooked regime throws;
+     * the early return above keeps both safe topologies untouched (an
+     * injected hermetic double, or an already-built client under the hooked
+     * regime), so only the lazy "connect" step is gated.
+     *
+     * @throws \RuntimeException when the regime probe reports hooks inactive
+     *     and no client exists yet — the unhooked worker must never hold a
+     *     blocking pool.
      */
     public function getHttpClient(): Client
     {
         if ($this->httpClient !== null) {
             return $this->httpClient;
+        }
+
+        // phlix-myanimelist-004: regime check at the construction point.
+        // requestAndWait()'s two try/catch arms already contain this throw
+        // (logged as a transport error, answered no-result); the throw is
+        // the refusal for any other caller.
+        if (!$this->coroutineHooksActive()) {
+            throw new \RuntimeException(
+                'myanimelist transport refuses to construct its HTTP client: coroutine runtime'
+                . ' hooks are not active (ext-swoole with the runtime hooks enabled is'
+                . ' required); a client built on an unhooked worker would block the'
+                . ' resident worker on every connect and read'
+            );
         }
 
         if ($this->verifyTls === false) {

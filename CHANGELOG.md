@@ -6,6 +6,18 @@ from git tags.
 
 ## [Unreleased]
 
+- PHP 8.5 compatibility (owner directive 2026-12-27, upgrade wave): the
+  suite is now deprecation-free on 8.5.14 and 8.3.38 — `composer update`
+  under both platforms (phpunit 12.5.50 → 12.5.51, phpstan 2.4.0 → 2.4.1,
+  no constraint changes needed: `require.php` was already `>=8.3` and
+  there is no `config.platform.php` pin). Cures: `ReflectionProperty/
+  Method::setAccessible(true)` calls removed from the tests (no-op since
+  8.1, deprecated in 8.5) and the `Retry-After` HTTP-date format moved
+  from the deprecated `\DateTimeInterface::RFC7231` constant to
+  `MyanimelistTransport::HTTP_DATE_FORMAT`, a public constant carrying
+  the identical verbatim format string, so the parse/format round-trip
+  behaviour is unchanged on every PHP line. CI phpunit matrix extended
+  to `['8.3', '8.4', '8.5']`.
 - Restore the consulted-vs-answered rule prose in the provider docblocks:
   the S-myanimelist-22 refactor (be72f81) had reverted the reconciled
   `sourceName()`/`supportedMediaTypes()` docblocks back to a bare name and an

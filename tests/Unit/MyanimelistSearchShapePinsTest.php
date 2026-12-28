@@ -136,7 +136,6 @@ final class MyanimelistSearchShapePinsTest extends TestCase
 
         $adapter = new MyanimelistMetadataProviderAdapter($syntheticSource);
         $slot = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'adapter');
-        $slot->setAccessible(true);
         $slot->setValue($provider, $adapter);
 
         // Reachability law (-039): every id the real adapter emits is a

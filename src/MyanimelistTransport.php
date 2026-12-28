@@ -171,6 +171,19 @@ final class MyanimelistTransport
     private const MAX_RETRY_AFTER_SEC = 300.0;
 
     /**
+     * RFC 7231 IMF-fixdate, e.g. `Sun, 06 Nov 1994 08:49:37 GMT` — the
+     * canonical HTTP-date wire format a `Retry-After` header may carry.
+     *
+     * This is the verbatim value of {@see \DateTimeInterface::RFC7231},
+     * which PHP 8.5 deprecates because the format hard-codes GMT and
+     * ignores the associated timezone — exactly the behaviour the
+     * Retry-After parse below documents and depends on. Spelling the
+     * format as a literal keeps that parse/format round-trip identical on
+     * every PHP line and sidesteps the deprecation without changing it.
+     */
+    public const HTTP_DATE_FORMAT = 'D, d M Y H:i:s \G\M\T';
+
+    /**
      * Upper bound (seconds) on the inline park a rate-limited leader takes
      * inside {@see enforceRateLimit()} before the lookup defers instead of
      * issuing (phlix-myanimelist-017, S-mal-013).
@@ -2050,7 +2063,7 @@ final class MyanimelistTransport
                 // fields would be read in the host timezone, shifting every
                 // instant by the host offset (a +14400s "wait" in NY).
                 $when = \DateTimeImmutable::createFromFormat(
-                    \DateTimeInterface::RFC7231,
+                    self::HTTP_DATE_FORMAT,
                     $retryAfter,
                     new \DateTimeZone('UTC')
                 );
@@ -2062,7 +2075,7 @@ final class MyanimelistTransport
                 // result only when the formatted round-trip reproduces the
                 // header verbatim. Contradictory or non-canonical dates then
                 // take the same safe-default path as unparseable ones.
-                if ($when !== false && $when->format(\DateTimeInterface::RFC7231) === $retryAfter) {
+                if ($when !== false && $when->format(self::HTTP_DATE_FORMAT) === $retryAfter) {
                     $candidate = (float) ($when->getTimestamp() - time());
                     if (is_finite($candidate) && $candidate > 0.0) {
                         $delaySeconds = min($candidate, self::MAX_RETRY_AFTER_SEC);

@@ -55,7 +55,6 @@ final class MyanimelistTransportTest extends TestCase
     private function transportOf(MyanimelistMetadataProvider $provider): MyanimelistTransport
     {
         $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'transport');
-        $prop->setAccessible(true);
 
         return $prop->getValue($provider);
     }
@@ -110,7 +109,6 @@ final class MyanimelistTransportTest extends TestCase
         $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         // No-op the rate-limit sleep and the cooperative-wait tick so the test
@@ -133,7 +131,6 @@ final class MyanimelistTransportTest extends TestCase
     private function invoke(MyanimelistMetadataProvider $provider, string $method, array $args): mixed
     {
         $m = new \ReflectionMethod($provider, $method);
-        $m->setAccessible(true);
         return $m->invokeArgs($provider, $args);
     }
 
@@ -295,7 +292,6 @@ final class MyanimelistTransportTest extends TestCase
         $this->assertNull($result);
 
         $ref = new \ReflectionProperty(MyanimelistTransport::class, 'retryAfterUntil');
-        $ref->setAccessible(true);
         $this->assertGreaterThan(0.0, $ref->getValue($this->transportOf($provider)), 'Retry-After back-off was not recorded');
     }
 
@@ -320,7 +316,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
@@ -352,7 +347,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
@@ -388,7 +382,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         // Timing closures go through the visible test seams (PG-178);
@@ -438,7 +431,6 @@ final class MyanimelistTransportTest extends TestCase
 
             $ref = new \ReflectionClass(MyanimelistTransport::class);
             $httpClient = $ref->getProperty('httpClient');
-            $httpClient->setAccessible(true);
 
             // Track the options that get passed to request()
             $fakeClient = new class extends Client {
@@ -537,7 +529,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
@@ -595,7 +586,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
@@ -671,7 +661,6 @@ final class MyanimelistTransportTest extends TestCase
         $client = $this->invoke($provider, 'getHttpClient', []);
 
         $poolProp = new \ReflectionProperty(Client::class, '_connectionPool');
-        $poolProp->setAccessible(true);
         $pool = $poolProp->getValue($client);
         $this->assertIsObject($pool);
 
@@ -679,7 +668,6 @@ final class MyanimelistTransportTest extends TestCase
         \Workerman\Worker::$globalEvent = new \Workerman\Events\Select();
         try {
             $create = new \ReflectionMethod($pool, 'create');
-            $create->setAccessible(true);
             $connection = $create->invoke($pool, 'tcp://127.0.0.1:9', true, '');
             $this->assertInstanceOf(\Workerman\Connection\AsyncTcpConnection::class, $connection);
 
@@ -687,7 +675,6 @@ final class MyanimelistTransportTest extends TestCase
                 \Workerman\Connection\AsyncTcpConnection::class,
                 'socketContext'
             );
-            $contextProp->setAccessible(true);
             /** @var array<string, mixed> $socketContext */
             $socketContext = $contextProp->getValue($connection);
 
@@ -801,12 +788,10 @@ final class MyanimelistTransportTest extends TestCase
         $client = $this->invoke($provider, 'getHttpClient', []);
 
         $poolProp = new \ReflectionProperty(Client::class, '_connectionPool');
-        $poolProp->setAccessible(true);
         $pool = $poolProp->getValue($client);
         $this->assertIsObject($pool);
 
         $optionsProp = new \ReflectionProperty($pool, 'options');
-        $optionsProp->setAccessible(true);
         /** @var array<string, mixed> $poolOptions */
         $poolOptions = $optionsProp->getValue($pool);
 
@@ -865,7 +850,6 @@ final class MyanimelistTransportTest extends TestCase
     public function test_tls_posture_is_resolved_at_constructor_boundary(): void
     {
         $prop = new \ReflectionProperty(MyanimelistTransport::class, 'verifyTls');
-        $prop->setAccessible(true);
 
         $this->assertTrue($prop->getValue($this->transportOf($this->makeDriver(['client_id' => 'test-id']))));
         $this->assertFalse($prop->getValue($this->transportOf($this->makeDriver(
@@ -1260,7 +1244,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
@@ -1371,7 +1354,6 @@ final class MyanimelistTransportTest extends TestCase
         $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setClockForTest(static function () use (&$now): float {
@@ -1423,7 +1405,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $cacheProp = $ref->getProperty('cache');
-        $cacheProp->setAccessible(true);
 
         $seed = [];
         for ($i = 0; $i < 512; $i++) {
@@ -1457,7 +1438,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $cacheProp = $ref->getProperty('cache');
-        $cacheProp->setAccessible(true);
 
         $seed = [];
         for ($i = 0; $i < 40; $i++) {
@@ -1507,7 +1487,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $cacheProp = $ref->getProperty('cache');
-        $cacheProp->setAccessible(true);
 
         $seed = [];
         for ($i = 0; $i < 512; $i++) {
@@ -1543,7 +1522,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $negProp = $ref->getProperty('negativeCache');
-        $negProp->setAccessible(true);
 
         $seed = [];
         for ($i = 0; $i < 40; $i++) {
@@ -1581,7 +1559,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $negProp = $ref->getProperty('negativeCache');
-        $negProp->setAccessible(true);
 
         $seed = [];
         for ($i = 0; $i < 32; $i++) {
@@ -1625,7 +1602,6 @@ final class MyanimelistTransportTest extends TestCase
         $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setTimerSleepForTest(static function (float $s): void {
@@ -1826,7 +1802,6 @@ final class MyanimelistTransportTest extends TestCase
         $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         // Vector 1: synchronous throw from request().
@@ -1891,7 +1866,7 @@ final class MyanimelistTransportTest extends TestCase
     public function test_retry_after_http_date_records_distance_to_named_instant(): void
     {
         $when = (new \DateTimeImmutable('now +90 seconds', new \DateTimeZone('UTC')))
-            ->format(\DateTimeInterface::RFC7231);
+            ->format(MyanimelistTransport::HTTP_DATE_FORMAT);
         $provider = $this->makeProvider([
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $when], '{}'),
         ]);
@@ -1912,7 +1887,7 @@ final class MyanimelistTransportTest extends TestCase
     public function test_retry_after_http_date_in_the_past_uses_default_interval(): void
     {
         $when = (new \DateTimeImmutable('now -3600 seconds', new \DateTimeZone('UTC')))
-            ->format(\DateTimeInterface::RFC7231);
+            ->format(MyanimelistTransport::HTTP_DATE_FORMAT);
         $provider = $this->makeProvider([
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $when], '{}'),
         ]);
@@ -1930,7 +1905,7 @@ final class MyanimelistTransportTest extends TestCase
     public function test_retry_after_http_date_far_future_is_clamped_to_the_cap(): void
     {
         $when = (new \DateTimeImmutable('now +99999 seconds', new \DateTimeZone('UTC')))
-            ->format(\DateTimeInterface::RFC7231);
+            ->format(MyanimelistTransport::HTTP_DATE_FORMAT);
         $provider = $this->makeProvider([
             'api.myanimelist.net' => new Response(429, ['Retry-After' => $when], '{}'),
         ]);
@@ -1975,7 +1950,7 @@ final class MyanimelistTransportTest extends TestCase
     {
         $weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
         $header = (new \DateTimeImmutable('now + 90 seconds', new \DateTimeZone('UTC')))
-            ->format(\DateTimeInterface::RFC7231);
+            ->format(MyanimelistTransport::HTTP_DATE_FORMAT);
         $trueWeekday = substr($header, 0, 3);
         // Name the FOLLOWING weekday for the same date — the header is
         // self-contradictory whatever day the suite runs on.
@@ -2023,7 +1998,6 @@ final class MyanimelistTransportTest extends TestCase
     private function cacheOf(MyanimelistMetadataProvider $provider): array
     {
         $prop = new \ReflectionProperty(MyanimelistTransport::class, 'cache');
-        $prop->setAccessible(true);
 
         /** @var array<string, mixed> $cache */
         $cache = $prop->getValue($this->transportOf($provider));
@@ -2215,7 +2189,6 @@ final class MyanimelistTransportTest extends TestCase
     private function retryAfterUntil(MyanimelistMetadataProvider $provider): float
     {
         $prop = new \ReflectionProperty(MyanimelistTransport::class, 'retryAfterUntil');
-        $prop->setAccessible(true);
 
         /** @var float $value */
         $value = $prop->getValue($this->transportOf($provider));
@@ -2314,7 +2287,6 @@ final class MyanimelistTransportTest extends TestCase
         $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setClockForTest(static function () use ($counters): float {
@@ -2383,7 +2355,6 @@ final class MyanimelistTransportTest extends TestCase
     private function lastRequestTimestampOf(MyanimelistMetadataProvider $provider): float
     {
         $prop = new \ReflectionProperty(MyanimelistTransport::class, 'lastRequestTimestamp');
-        $prop->setAccessible(true);
 
         /** @var float $value */
         $value = $prop->getValue($this->transportOf($provider));
@@ -2511,7 +2482,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $ticks = 0;
@@ -2567,7 +2537,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $ticks = 0;
@@ -2670,7 +2639,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $ticks = 0;
@@ -2746,7 +2714,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $ticks = 0;
@@ -2847,7 +2814,6 @@ final class MyanimelistTransportTest extends TestCase
         $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setClockForTest(static fn (): float => 1000.0);
@@ -3319,7 +3285,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $logger = new class extends AbstractLogger {
@@ -3397,7 +3362,6 @@ final class MyanimelistTransportTest extends TestCase
         }
 
         $prop = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
-        $prop->setAccessible(true);
         $this->assertNull(
             $prop->getValue($this->transportOf($provider)),
             'the refusal must not leave a built pool behind'
@@ -3425,7 +3389,6 @@ final class MyanimelistTransportTest extends TestCase
         );
 
         $prop = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
-        $prop->setAccessible(true);
         $this->assertNull(
             $prop->getValue($this->transportOf($provider)),
             'a direct unhooked requestAndWait must never build the transport'
@@ -3445,7 +3408,6 @@ final class MyanimelistTransportTest extends TestCase
     private function readTransportProp(MyanimelistMetadataProvider $provider, string $name): mixed
     {
         $prop = (new \ReflectionClass(MyanimelistTransport::class))->getProperty($name);
-        $prop->setAccessible(true);
 
         return $prop->getValue($this->transportOf($provider));
     }
@@ -3474,7 +3436,6 @@ final class MyanimelistTransportTest extends TestCase
         $provider->onDisable();
 
         $prop = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('httpClient');
-        $prop->setAccessible(true);
         $prop->setValue($this->transportOf($provider), $counters->transport);
 
         return $leader;
@@ -3675,7 +3636,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setClockForTest(static fn (): float => 1_000.0);
@@ -3703,7 +3663,6 @@ final class MyanimelistTransportTest extends TestCase
 
         // 15 s recorded window against the 11 s envelope.
         $until = $ref->getProperty('retryAfterUntil');
-        $until->setAccessible(true);
         $until->setValue($this->transportOf($provider), 1_015.0);
 
         $this->assertNull($provider->httpGetJson('https://api.myanimelist.net/v2/anime/1'));
@@ -3764,7 +3723,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         // Clock advances 0.1 s per lookup — arrivals at 10/s, the shape the
@@ -3784,7 +3742,6 @@ final class MyanimelistTransportTest extends TestCase
 
         // One 429 naming the documented maximum window: 300 s from now.
         $until = $ref->getProperty('retryAfterUntil');
-        $until->setAccessible(true);
         $until->setValue($this->transportOf($provider), 1_300.0);
 
         $distinctMisses = 20;
@@ -3845,7 +3802,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $until = $ref->getProperty('retryAfterUntil');
-        $until->setAccessible(true);
         $until->setValue($this->transportOf($providerA), 1_030.0);
 
         $this->assertFalse($this->transportOf($providerA)->enforceRateLimit(11.0), 'a 30 s window outlasts the 11 s envelope');
@@ -3867,7 +3823,6 @@ final class MyanimelistTransportTest extends TestCase
         });
 
         $last = $ref->getProperty('lastRequestTimestamp');
-        $last->setAccessible(true);
         $last->setValue($this->transportOf($providerB), 1_030.0);
 
         $this->assertFalse($this->transportOf($providerB)->enforceRateLimit(11.0), 'queue depth alone can exceed the envelope');
@@ -3921,7 +3876,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $provider->setClockForTest(static fn (): float => 1_000.0);
@@ -3936,7 +3890,6 @@ final class MyanimelistTransportTest extends TestCase
 
         // 8 s recorded window — inside the 11 s envelope.
         $until = $ref->getProperty('retryAfterUntil');
-        $until->setAccessible(true);
         $until->setValue($this->transportOf($provider), 1_008.0);
 
         $result = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/1');
@@ -3967,10 +3920,8 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $until = $ref->getProperty('retryAfterUntil');
-        $until->setAccessible(true);
         $until->setValue($this->transportOf($provider), 1_002.0);
         $last = $ref->getProperty('lastRequestTimestamp');
-        $last->setAccessible(true);
         $last->setValue($this->transportOf($provider), 0.0);
 
         /** @var list<float> $sleeps */
@@ -4013,10 +3964,8 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $until = $ref->getProperty('retryAfterUntil');
-        $until->setAccessible(true);
         $until->setValue($this->transportOf($provider), 1_001.0);
         $last = $ref->getProperty('lastRequestTimestamp');
-        $last->setAccessible(true);
         $last->setValue($this->transportOf($provider), 0.0);
 
         /** @var list<float> $sleeps */
@@ -4055,7 +4004,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $last = $ref->getProperty('lastRequestTimestamp');
-        $last->setAccessible(true);
         $last->setValue($this->transportOf($provider), 1_000.0);
 
         $throws = 0;
@@ -4122,11 +4070,9 @@ final class MyanimelistTransportTest extends TestCase
         $ref = new \ReflectionClass(MyanimelistTransport::class);
 
         $flight = $ref->getProperty('inFlight');
-        $flight->setAccessible(true);
         $flight->setValue($this->transportOf($provider), [$key => true]);
 
         $until = $ref->getProperty('retryAfterUntil');
-        $until->setAccessible(true);
         $until->setValue($this->transportOf($provider), $retryAfterUntil);
 
         $provider->setWaitTickForTest(static function () use ($counters): void {
@@ -4154,7 +4100,6 @@ final class MyanimelistTransportTest extends TestCase
         $base = $counters->now;
 
         $flight = new \ReflectionProperty(MyanimelistTransport::class, 'inFlight');
-        $flight->setAccessible(true);
 
         // The leader completes at t+15 — inside the aligned bound, past the
         // old 11 s one.
@@ -4339,7 +4284,6 @@ final class MyanimelistTransportTest extends TestCase
         $other = $this->makeFleetWorker($ledger, 1000.0, $foreignSleeps);
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $last = $ref->getProperty('lastRequestTimestamp');
-        $last->setAccessible(true);
         $last->setValue($this->transportOf($other), 1030.0);
         $this->assertTrue($this->transportOf($other)->enforceRateLimit());
         $this->assertSame([31.0], $foreignSleeps, 'the other worker parks to its own local floor');
@@ -4399,7 +4343,6 @@ final class MyanimelistTransportTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $last = $ref->getProperty('lastRequestTimestamp');
-        $last->setAccessible(true);
         $last->setValue($this->transportOf($provider), 1005.0);
 
         $this->assertTrue($this->transportOf($provider)->enforceRateLimit(), 'throw 1: contained');

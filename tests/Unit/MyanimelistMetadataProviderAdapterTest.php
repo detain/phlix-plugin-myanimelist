@@ -43,7 +43,6 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
     private function transportOf(MyanimelistMetadataProvider $provider): MyanimelistTransport
     {
         $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'transport');
-        $prop->setAccessible(true);
 
         return $prop->getValue($provider);
     }
@@ -146,7 +145,6 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         // collaborator behind the driver (state moved there in the
         // S-myanimelist-23 decomposition; transportOf() resolves it).
         $httpClient = new \ReflectionProperty(MyanimelistTransport::class, 'httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         // Noop the rate-limit sleep and cooperative-wait tick via the visible
@@ -364,7 +362,6 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
                 => ['data' => [['node' => ['id' => 1]]]],
         ]);
         $ref = new \ReflectionMethod($provider, 'registerWithMetadataManager');
-        $ref->setAccessible(true);
         $ref->invoke($provider, $container);
 
         $this->assertSame([], $provider->requestedUrls, 'registration must never touch the HTTP transport');
@@ -387,7 +384,6 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
 
         $provider = $this->makeProviderWithProbe([]);
         $ref = new \ReflectionMethod($provider, 'registerWithMetadataManager');
-        $ref->setAccessible(true);
 
         // Must not throw.
         $ref->invoke($provider, $container);
@@ -430,7 +426,6 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
     {
         $reflection = new \ReflectionClass(MyanimelistMetadataProviderAdapter::class);
         $method = $reflection->getMethod('usableTitle');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, $value);
 
@@ -463,7 +458,6 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
     {
         $reflection = new \ReflectionClass(MyanimelistMetadataProviderAdapter::class);
         $method = $reflection->getMethod('parseMalId');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, $input);
 
@@ -872,7 +866,6 @@ final class MyanimelistMetadataProviderAdapterTest extends TestCase
         ]);
 
         $ref = new \ReflectionMethod($provider, 'registerWithMetadataManager');
-        $ref->setAccessible(true);
         $ref->invoke($provider, $container);
 
         $adapter = $manager->registered;

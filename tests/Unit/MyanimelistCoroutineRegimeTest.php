@@ -47,7 +47,6 @@ final class MyanimelistCoroutineRegimeTest extends TestCase
     private function transportOf(MyanimelistMetadataProvider $provider): MyanimelistTransport
     {
         $prop = new \ReflectionProperty(MyanimelistMetadataProvider::class, 'transport');
-        $prop->setAccessible(true);
 
         return $prop->getValue($provider);
     }
@@ -151,7 +150,6 @@ final class MyanimelistCoroutineRegimeTest extends TestCase
     private function invoke(MyanimelistMetadataProvider $provider, string $method, array $args): mixed
     {
         $m = new \ReflectionMethod($provider, $method);
-        $m->setAccessible(true);
 
         return $m->invokeArgs($provider, $args);
     }
@@ -161,7 +159,6 @@ final class MyanimelistCoroutineRegimeTest extends TestCase
         // Request state lives on the transport collaborator since the
         // S-myanimelist-23 decomposition; read it through transportOf().
         $p = (new \ReflectionClass(MyanimelistTransport::class))->getProperty($property);
-        $p->setAccessible(true);
 
         return $p->getValue($this->transportOf($provider));
     }
@@ -317,7 +314,6 @@ final class MyanimelistCoroutineRegimeTest extends TestCase
 
         $ref = new \ReflectionClass(MyanimelistTransport::class);
         $httpClient = $ref->getProperty('httpClient');
-        $httpClient->setAccessible(true);
         $httpClient->setValue($this->transportOf($provider), $fakeClient);
 
         $body = $provider->httpGetJson('https://api.myanimelist.net/v2/anime/42?fields=id,title');
@@ -377,7 +373,6 @@ final class MyanimelistCoroutineRegimeTest extends TestCase
 
         $url = 'https://api.myanimelist.net/v2/anime/7?fields=id';
         $p = (new \ReflectionClass(MyanimelistTransport::class))->getProperty('cache');
-        $p->setAccessible(true);
         $p->setValue($this->transportOf($driver), [md5($url) => [['id' => 7], 999.0]]);
 
         $this->assertSame(['id' => 7], $driver->httpGetJson($url));

@@ -16,8 +16,11 @@ jobs:
     runs-on: ubuntu-26.04
     strategy:
       matrix:
-        # phlix-shared requires PHP ^8.3, so the matrix matches.
-        php: ['8.3', '8.4']
+        # phlix-shared requires PHP ^8.3; the matrix covers every PHP line the
+        # estate supports: 8.3 (floor), 8.4, and 8.5 (owner directive 2026-12-27,
+        # PHP 8.5 compatibility wave — composer.json carries no platform ceiling
+        # and the lock resolves identically under 8.3 and 8.5).
+        php: ['8.3', '8.4', '8.5']
     steps:
       # MAL-04: pinned to the full SHA (estate-canonical; the v7.0.1 tag resolves here).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

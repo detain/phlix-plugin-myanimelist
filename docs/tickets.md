@@ -130,6 +130,7 @@ ledgers are not cross-referenced here.
 | phlix-myanimelist-036 | `.claude/rules/testing.md` coverage-upload claim corrected to mirror README and workflow (gated, fail-closed, same-repo only). |
 | phlix-myanimelist-037 | Protocol note must show the fields param `buildSearchUrl()` really sends and the 3-page `SEARCH_MAX_PAGES` budget. |
 | phlix-myanimelist-039 | `onEnable()` docblock reflects boot-time activation reality (server `73b51cdb` merged, no released tag carries it) instead of stale future tense. |
+| phlix-myanimelist-041 | Manifest floor vs. consult capability (landed as S-mal-028): `phlix_min_server_version: "1.2.0"` covers install/configure/enable mechanics only; the owner decision to keep the floor and rely on the README disclosure is recorded under *Owner decisions* below. |
 | phlix-myanimelist-043 | Every bare `CLAUDE.md` citation qualified to `phlix-server/CLAUDE.md` (with -044: both findings drove the one qualification pass). |
 | phlix-myanimelist-044 | Second member of the bare-`CLAUDE.md`-citation pair qualified to `phlix-server/CLAUDE.md` (with -043). |
 | phlix-myanimelist-045 | Create this ticket-ID legend (`docs/tickets.md`). |
@@ -137,6 +138,16 @@ ledgers are not cross-referenced here.
 | phlix-myanimelist-050 | Single-flight covers the adapter's TWO-HOP path: `search()` = `findIdByTitle` then details, coalesced between the cold-cache check and the response. |
 | phlix-myanimelist-051 | The stub's promised "byte-for-byte in sync" with the host interface is enforced, not prose-only (with -034). |
 | phlix-myanimelist-065 | The three ID families conflate and this legend indexed only one of them: cross-index all of them, and correct the CHANGELOG's mislabeled decomposition ticket by append-only erratum (landed as S-mal-027). |
+
+## Owner decisions — ruled posture on record
+
+The rows below are owner rulings on open decisions: the alternatives weighed,
+what was chosen, and why. They bind no code — they record that the question
+was asked and answered, so a future reader does not re-open it as an oversight.
+
+| Item | Decision and its basis |
+|------|------------------------|
+| myanimelist-041 — `phlix_min_server_version` floor vs. capability handshake (landed as S-mal-028; owner ruling 2026-12-28, board `go` per owner n22 bulk decision). | The manifest floor `1.2.0` (`plugin.json:4`) admits tagged 1.2.0–1.2.3 hosts where enabling this plugin is pure theater: no error, no log, no metadata, because no code in those builds consults registered plugin sources. The consult-capability truth cannot be keyed to any self-reported version: `PluginSourceConsultation` landed on `phlix-server` master 2026-07-21 (`aa16e46f`), *after* the `v1.2.3` tag (2026-07-12, `c17bb9ec`) — and that tag itself still reports `Version::STRING = '1.2.2'`; the `1.2.3` self-report first appears 2026-08-05 (`27847f93`). So 2026-07-21→08-04 builds carrying the capability while reporting `1.2.2` are indistinguishable from the incapable tagged hosts. **Ruled:** README-only posture — the *Phlix server (capability)* section (`README.md`) is the disclosure of record ("built after the `v1.2.3` tag"), the floor stays `1.2.0` covering install/configure/enable mechanics, and no manifest number can honestly key the consult era. **Deferred:** the capability-handshake alternative (server exposes a `metadata_sources_v1` flag on settings/GET; the plugin gates `onEnable` on it) — rejected for now as a cross-repo `phlix-server` change; if it ever lands, that gate is what makes a below-capability host refuse enable loudly instead of depending on the operator reading this disclosure. |
 
 ## Accepted posture — known costs on record
 

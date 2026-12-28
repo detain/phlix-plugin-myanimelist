@@ -58,9 +58,15 @@ itself still reports `1.2.2`, and the `1.2.3` value first appears on builds
 from 2026-08-05 onward. Builds carrying the consultation capability while
 still reporting `1.2.2` (2026-07-21 through 2026-08-04) are indistinguishable
 from the incapable tagged hosts, so no manifest floor keyed to the
-self-reported version can cleanly separate the eras — raising the declared
-value is an open owner decision. On a 1.2.0–1.2.3 tagged host, an installed,
-configured, enabled plugin errors nothing and logs nothing — items simply
+self-reported version can cleanly separate the eras. **Owner decision
+(2026-12-28, phlix-myanimelist-041):** the declared floor stays `1.2.0`
+and this disclosure is the remedy of record; the capability-handshake
+alternative (server exposes a `metadata_sources_v1` flag on settings/GET,
+the plugin gates enable on it) was weighed and deferred as a cross-repo
+`phlix-server` change. The decision row lives in
+[`docs/tickets.md`](docs/tickets.md). On a 1.2.0–1.2.3 tagged host, an
+installed, configured, enabled plugin errors nothing and logs nothing —
+items simply
 never receive MAL-sourced metadata, because no code in those builds consults
 it. On a post-v1.2.3 build enabling is what activates consultation: see the
 *After enabling* section below.

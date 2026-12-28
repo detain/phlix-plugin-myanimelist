@@ -603,7 +603,7 @@ final class MyanimelistTransportTest extends TestCase
         $this->assertSame([
             'X-MAL-CLIENT-ID' => 'test-id',
             'Accept' => 'application/json',
-            'User-Agent' => 'phlix-plugin-myanimelist/0.3.0 (+https://github.com/detain/phlix-plugin-myanimelist)',
+            'User-Agent' => 'phlix-plugin-myanimelist/0.4.0 (+https://github.com/detain/phlix-plugin-myanimelist)',
         ], $captured['headers']);
 
         // Wire law: serialize through the same path the vendored client takes
@@ -621,7 +621,7 @@ final class MyanimelistTransportTest extends TestCase
         // overlay REPLACES the vendor's default `workerman/http-client` stamp
         // (Request::__construct seeds the default; same-key application wins).
         $this->assertStringContainsString(
-            "\r\nUser-Agent: phlix-plugin-myanimelist/0.3.0 "
+            "\r\nUser-Agent: phlix-plugin-myanimelist/0.4.0 "
             . "(+https://github.com/detain/phlix-plugin-myanimelist)\r\n",
             $wire
         );

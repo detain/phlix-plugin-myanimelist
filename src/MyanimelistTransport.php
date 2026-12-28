@@ -131,7 +131,7 @@ final class MyanimelistTransport
      * a release that bumps plugin.json without re-deriving this literal is
      * caught red, not silently misattributed.
      */
-    public const USER_AGENT = 'phlix-plugin-myanimelist/0.3.0 (+https://github.com/detain/phlix-plugin-myanimelist)';
+    public const USER_AGENT = 'phlix-plugin-myanimelist/0.4.0 (+https://github.com/detain/phlix-plugin-myanimelist)';
 
     /**
      * Minimum interval between API requests in seconds (rate protection).

@@ -4,7 +4,57 @@ All notable changes to this plugin are documented here. The format follows
 Keep a Changelog; versions follow SemVer. Catalog release entries are built
 from git tags.
 
-## [Unreleased]
+## [0.4.0] — 2026-12-28 (cut `v0.4.0`; this section's commit is the tagged one)
+
+The S-mal-029 release ritual: the 81 commits merged since `v0.3.0` (tagged at
+`7ae6fd5`, 2026-10-30) ship as `0.4.0`. A minor bump is the honest read of the
+wave — it carries new user-facing behavior (`ca_bundle` as a third TLS rung,
+S-mal-011; host-wire aliases and the memoized final map, S-mal-025; the
+machine-wide token bucket, S-mal-015) and PHP 8.5 support, not a bugfix-only
+patch. The bullets below are the former `## [Unreleased]` section kept verbatim
+and in place, per the verbatim-history law; this paragraph is the only text the
+cut adds to them. Newest-first holds at the section level (`0.4.0` sits atop the
+file) and roughly within it — the wave opens with the newest work — but the
+banked entries are interleaved in the order they were written, and the law that
+keeps their text untouched keeps their positions untouched too, so the bullet
+list is not a strict date sort.
+
+Release identity, aligned by this commit: `plugin.json` `version`
+`0.3.0 → 0.4.0`, and `MyanimelistTransport::USER_AGENT` re-derived to
+`phlix-plugin-myanimelist/0.4.0` together with the two literals in
+`MyanimelistTransportTest` that pin it, so the coupling test
+(`test_user_agent_version_is_coupled_to_plugin_json`) stays green and the wire
+attribution names the release actually shipping rather than the last tagged
+one. `phlix_min_server_version` is deliberately unchanged at `1.2.0`: the floor
+decision is S-mal-028, still open on the board, and README's *Phlix server
+(capability)* section already carries the honest prose for that value.
+
+Two items in this acceptance are outside what a lane here can do, and are
+recorded rather than pretended done. (1) **The tag.** Annotated `v0.4.0` is cut
+locally at this commit; pushing it to `origin` is an owner release action — a
+lane's one permitted push is `push origin master`, so the tag stays local until
+the owner pushes it, and until then `v0.4.0` resolves only in this checkout.
+(2) **The catalog pin.** Catalog release entries are built from git tags by
+reading `plugin.json` at the tag, so the `detain/phlix-plugins` entry for this
+plugin (its `ref`, `version`, `artifactSha256`) can only be re-pinned after the
+tag is public — the checksum is not computable before then. That checkout is
+also outside this step's lock scope.
+
+One promise this cut overtakes, stated plainly: `lookup()` and the filename
+corpus it alone exercises were announced as "scheduled for removal in v0.4.0"
+(README:183, `MyanimelistMetadataProvider::lookup()`'s `@deprecated` at
+`src/MyanimelistMetadataProvider.php:827`, and
+`MyanimelistMapper.php:465-468`). Removing them is a behavior change, not
+release hygiene, so this step did not do it and the code still ships them. The
+removal window therefore moves to `0.5.0`; those three sites still name
+`v0.4.0` and are now stale — they are outside this step's locks (CHANGELOG.md,
+plugin.json) and need their own docs step to re-point them.
+
+> **Note on the history above this section.** `v0.2.0` and `v0.3.0` exist as
+> tags but have no sections in this file: it was first committed after both had
+> already shipped, so those eras are undocumented here rather than missing from
+> the release line. No history was reconstructed for them at this cut — an era
+> section is written when its release is made, not back-filled from git.
 
 - PHP 8.5 compatibility (owner directive 2026-12-27, upgrade wave): the
   suite is now deprecation-free on 8.5.14 and 8.3.38 — `composer update`
